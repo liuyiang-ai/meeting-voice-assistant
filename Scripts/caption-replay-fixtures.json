@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 1,
+  "fixtures": [
+    {
+      "id": "mandarin_long_continuous",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "mustExceedAudioDurationSeconds": 14,
+      "utterances": [
+        {
+          "text": "今天我们做一轮持续时间更长的实时字幕回放测试，从会议开始一直记录到最后一项检查全部完成。说话人会尽量保持正常语速，不要在句子中间刻意停下来，系统需要把每一个一百毫秒的音频缓冲区按顺序送给真正的流式识别器。我们要观察草稿字幕是否会随着讲话逐步增长，也要检查它在修改前一个词语时有没有产生新的更新。随后会把所有最终结果与人工准备的参考文本逐字比较，统计额外插入、遗漏和替换的字符。请把最后几项注意事项听清楚：如果发现时间戳不稳定，要记录发生在哪一段；如果长时间没有草稿，要单独标记；在结束之前，负责测试和发布的同事需要确认每一项结果都已保存，并且最后一句字幕没有因为回放结束而被截断。",
+          "anchor": "负责测试和发布的同事"
+        }
+      ],
+      "referencePhrases": [
+        "实时字幕回放测试",
+        "负责测试和发布的同事"
+      ]
+    },
+    {
+      "id": "mandarin_natural_pause",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "早上好，我们先确认一下会议的实时字幕是否正常显示。",
+          "anchor": "实时字幕是否正常显示"
+        },
+        {
+          "text": "如果识别内容有误，结束后再对照最终结果。",
+          "anchor": "对照最终结果"
+        }
+      ],
+      "pauseAfterUtteranceSeconds": [1.2],
+      "referencePhrases": [
+        "会议的实时字幕",
+        "对照最终结果"
+      ]
+    },
+    {
+      "id": "mandarin_short_pause",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "现在开始测试。",
+          "anchor": "现在开始测试"
+        },
+        {
+          "text": "短暂停顿之后，第二句话应该继续进入同一个回放案例。",
+          "anchor": "同一个回放案例"
+        }
+      ],
+      "pauseAfterUtteranceSeconds": [0.25],
+      "referencePhrases": [
+        "现在开始测试",
+        "同一个回放案例"
+      ]
+    },
+    {
+      "id": "mandarin_whisper_short_turns",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 198,
+      "utterances": [
+        {"text": "现在开始检查。", "anchor": "开始检查"},
+        {"text": "先听完这句话。", "anchor": "这句话"},
+        {"text": "再确认风控。", "anchor": "确认风控"}
+      ],
+      "pauseAfterUtteranceSeconds": [1.0, 1.0]
+    },
+    {
+      "id": "mandarin_condition_and_negation",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "如果风控还没有批准，请不要签字。",
+          "anchor": "不要签字"
+        },
+        {
+          "text": "管理费还是百分之二点五，不会上调到百分之三。",
+          "anchor": "不会上调"
+        }
+      ],
+      "pauseAfterUtteranceSeconds": [1.3],
+      "referencePhrases": ["如果", "没有批准", "不要签字", "不会上调"]
+    },
+    {
+      "id": "mandarin_english_terms",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "在 Python 客户端中检查 WebSocket 连接，确认 JSON 中保留 Nemotron 3.5 的 full partial transcript 能力。",
+          "anchor": "WebSocket"
+        }
+      ],
+      "referencePhrases": [
+        "Python",
+        "WebSocket",
+        "Nemotron 3.5"
+      ]
+    },
+    {
+      "id": "mandarin_phonetic_negative",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "派森今天把微波炉旁边的插座换了。新配件标的是三点五号，先核对型号，再决定要不要下单。",
+          "anchor": "新配件标的是三点五号"
+        }
+      ],
+      "referencePhrases": [
+        "Python",
+        "WebSocket",
+        "Nemotron 3.5"
+      ]
+    },
+    {
+      "id": "mandarin_decimal_percent",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "这次测试版本是 3.5，目标准确率为 92.5%，端到端延迟控制在 0.8 秒以内。",
+          "anchor": "92.5%"
+        }
+      ],
+      "referencePhrases": [
+        "3.5",
+        "92.5%",
+        "0.8"
+      ]
+    },
+    {
+      "id": "research_listed_company_repeat",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {"text": "先看看腾讯，这家公司刚披露的三季报有什么变化？", "anchor": "三季报有什么变化"},
+        {"text": "还是腾讯，我主要想看收入和利润。", "anchor": "我主要想看收入和利润"}
+      ],
+      "pauseAfterUtteranceSeconds": [1.2],
+      "referencePhrases": ["腾讯", "三季报", "收入和利润"]
+    },
+    {
+      "id": "research_company_event_across_sentences",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {"text": "下一家公司是深度求索。", "anchor": "下一家公司是深度求索"},
+        {"text": "它发布了 DeepSeek V4 预览版，看看产品面向哪些用户。", "anchor": "看看产品面向哪些用户"}
+      ],
+      "pauseAfterUtteranceSeconds": [1.2],
+      "referencePhrases": ["深度求索", "DeepSeek V4", "预览版"]
+    },
+    {
+      "id": "research_event_intent_not_completed",
+      "language": "mandarinChinese",
+      "voice": "Tingting",
+      "rate": 180,
+      "utterances": [
+        {"text": "下面是假设案例。海岬机器人只是在考虑上市，融资还在谈，也没有签并购协议。", "anchor": "也没有签并购协议"}
+      ],
+      "referencePhrases": ["考虑上市", "融资还在谈", "没有签并购协议"]
+    },
+    {
+      "id": "english_stop_tail",
+      "language": "english",
+      "voice": "Samantha",
+      "rate": 180,
+      "utterances": [
+        {
+          "text": "Please capture the final sentence exactly as spoken, including every important word at the very end. Stop",
+          "anchor": "Stop"
+        }
+      ],
+      "referencePhrases": [
+        "every important word",
+        "Stop"
+      ]
+    }
+  ]
+}

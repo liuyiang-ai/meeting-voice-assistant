@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>会议语音助手</string>
+	<key>CFBundleExecutable</key>
+	<string>MeetingVoiceAssistant</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.yiang.meeting-voice-assistant</string>
+	<key>CFBundleName</key>
+	<string>会议语音助手</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>45</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>会议语音助手需要系统音频录制权限来诊断默认输出设备的声音电平和格式。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>会议语音助手需要麦克风来采集你选择的输入。目前诊断仅在本机检查声音电平和格式。</string>
+</dict>
+</plist>

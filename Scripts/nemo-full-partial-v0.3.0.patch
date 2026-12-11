@@ -1,0 +1,20 @@
+diff --git a/server/http/http_server.cpp b/server/http/http_server.cpp
+index 810dea2..2533520 100644
+--- a/server/http/http_server.cpp
++++ b/server/http/http_server.cpp
+@@ -1185,6 +1185,7 @@ struct Server::Impl {
+                     event["delta"] = extends_previous
+                                          ? alternative.transcript.substr(partial_transcript.size())
+                                          : alternative.transcript;
++                    event["transcript"] = alternative.transcript;
+                     partial_transcript = alternative.transcript;
+                 }
+                 event["audio_processed"] = result.audio_processed;
+@@ -1229,6 +1230,7 @@ struct Server::Impl {
+             session["input_audio_format"] = "pcm16";
+             session["sample_rate"] = sample_rate;
+             session["model"] = recognizer->model_name();
++            session["full_partial_transcript"] = true;
+             created["session"] = std::move(session);
+             if (!send(std::move(created)))
+                 return;
