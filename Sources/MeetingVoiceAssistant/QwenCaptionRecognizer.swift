@@ -267,6 +267,64 @@ struct QwenCaptionRecognizer: Sendable {
         return try await run(request, using: session)
     }
 
+    static func missingWindows(in journal: Data) -> [Range<Int>] {
+        var ranges = Set<Range<Int>>()
+        var done = Set<Range<Int>>()
+        for line in journal.split(separator: 10) {
+            guard line.range(of: Data("qwen".utf8)) != nil,
+                  let entry = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let type = entry["type"] as? String,
+                  type == "qwenWindowUntranscribed" || type == "qwenRecoveredText",
+                  let data = entry["payload"] as? [String: Any],
+                  let start = data["start"] as? Int, let end = data["end"] as? Int,
+                  start >= 0, end > start, end <= Int(UInt32.max / 4) else { continue }
+            if type == "qwenRecoveredText" {
+                done.insert(start..<end)
+            } else {
+                for offset in stride(from: start, to: end, by: maxSamples) {
+                    ranges.insert(offset..<min(end, offset + maxSamples))
+                }
+            }
+        }
+        return ranges.subtracting(done).sorted { $0.lowerBound < $1.lowerBound }
+    }
+
+    static func backfill(_ archive: MeetingArchive) async {
+        await archive.settle()
+        let directory = archive.directory
+        guard let events = try? Data(contentsOf: directory.appending(path: "events.jsonl"), options: .mappedIfSafe),
+              events.range(of: Data("qwenWindowUntranscribed".utf8)) != nil,
+              let audio = try? FileHandle(forReadingFrom: directory.appending(path: "audio.wav")) else { return }
+        defer { try? audio.close() }
+        let session = localSession()
+        defer { session.invalidateAndCancel() }
+        var failures = 0
+        let windows = missingWindows(in: events)
+        for range in windows {
+            guard !Task.isCancelled else { break }
+            do {
+                try audio.seek(toOffset: UInt64(44 + range.lowerBound * 4))
+                guard let data = try audio.read(upToCount: range.count * 4), data.count == range.count * 4 else {
+                    throw Failure("录音长度不足")
+                }
+                var samples = [Float](repeating: 0, count: range.count)
+                _ = samples.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+                let result = try await fallback(samples, using: session)
+                let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                struct Recovered: Encodable, Sendable { let start: Int; let end: Int; let text: String }
+                archive.record("qwenRecoveredText", Recovered(start: range.lowerBound, end: range.upperBound, text: text))
+                failures = 0
+            } catch {
+                failures += 1
+                archive.record("qwenBackfillFailed", ["start": range.lowerBound, "end": range.upperBound])
+                if failures >= 3 { break }
+            }
+        }
+        await archive.settle()
+        MeetingNoteExport.enqueue(directory: directory)
+    }
+
     static func localSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]

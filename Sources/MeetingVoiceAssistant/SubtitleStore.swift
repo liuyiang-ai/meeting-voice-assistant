@@ -349,6 +349,9 @@ final class SubtitleStore: ObservableObject {
     private var liveTranslationIdentity: SubtitleSegmentIdentity?
     private var liveDraftVersion: UInt64 = 0
     private var liveDraftSnapshot: (identity: SubtitleSegmentIdentity, text: String)?
+    var recognitionUnderPressure = false
+    private var discoveryReceipt: [SubtitleSegmentIdentity: UInt64] = [:]
+    private var deferredDiscovery = Set<SubtitleSegmentIdentity>()
     private var discoveryTask: Task<Void, Never>?
     private var discoveryQueue: [SubtitleSegmentIdentity: QueuedResearchDiscovery] = [:]
     private var discoveryAttempts: [DiscoveryAttemptKey: Int] = [:]
@@ -370,6 +373,7 @@ final class SubtitleStore: ObservableObject {
     }
 
     func settleForExit() async {
+        stoppingDiscovery = true
         queued.removeAll()
         translationDiscovery.removeAll()
         let tasks = Array(active.values) + Array(finishingPreviews.values.flatMap({ $0.values }))
@@ -390,6 +394,10 @@ final class SubtitleStore: ObservableObject {
                       independentRecording: Bool = false) {
         discoveryTask?.cancel()
         discoveryTask = nil
+        recognitionUnderPressure = false
+        replayRunning = false
+        discoveryReceipt.removeAll()
+        deferredDiscovery.removeAll()
         discoveryQueue.removeAll()
         discoveryAttempts.removeAll()
         discoveryRetryAt.removeAll()
@@ -496,6 +504,13 @@ final class SubtitleStore: ObservableObject {
         let meeting = meetingID
         let activeLiveSpeakerTask = liveSpeakerTask
         meetingEndedAt = end
+        recognitionUnderPressure = false
+        if researchConfiguration != nil {
+            for row in state.committedSubtitles where discoveryReceipt[row.identity] != row.originalVersion {
+                if discoveryQueue[row.identity] == nil { deferredDiscovery.insert(row.identity) }
+            }
+            replayUncovered(audit: true)
+        }
         liveSpeakerTask?.cancel()
         let shouldBackfillSpeakers = MeetingSpeakerSeparation.fluidAudioHelperIsAvailable
         if shouldBackfillSpeakers {
@@ -504,6 +519,7 @@ final class SubtitleStore: ObservableObject {
             speakerStatus = "等待结束后的说话人回填…"
         }
         archive.finish(at: end, reason: reason)
+        Task.detached(priority: .utility) { await QwenCaptionRecognizer.backfill(archive) }
         calendarTask?.cancel()
         calendarTask = nil
         Task {
@@ -777,6 +793,11 @@ final class SubtitleStore: ObservableObject {
         if updatedState != state { state = updatedState }
         if case .commit = event, let evicted = possibleEviction,
            state.committedSubtitles.first?.identity != evicted.identity {
+            if researchConfiguration != nil, discoveryReceipt[evicted.identity] != evicted.originalVersion,
+               discoveryQueue[evicted.identity]?.subtitle.originalVersion != evicted.originalVersion {
+                discoveryQueue.removeValue(forKey: evicted.identity)
+                deferredDiscovery.insert(evicted.identity)
+            }
             if olderSubtitles.isEmpty { hasEarlierSubtitles = true }
             else { olderSubtitles.append(evicted) }
         }
@@ -1595,11 +1616,67 @@ final class SubtitleStore: ObservableObject {
         return active[claim.request]?.isCancelled != true
     }
 
+    // A live revision always supersedes the queued snapshot, even after an asynchronous lookup.
+    func discoveryRow(_ id: SubtitleSegmentIdentity) -> CommittedSubtitle? {
+        state.committedSubtitles.first { $0.identity == id } ?? discoveryQueue[id]?.subtitle
+    }
+
+    func isArchivedDiscovery(_ request: TranslationRequest) -> Bool {
+        guard meetingEndedAt != nil, let row = discoveryQueue[request.identity]?.subtitle else { return false }
+        return row.originalVersion == request.sourceOriginalVersion && row.originalText == request.sourceText
+    }
+
+    private var replayRunning = false
+    private var stoppingDiscovery = false
+    nonisolated static func priorityDiscovery(_ text: String) -> Bool {
+        ["融资", "收购", "估值", "投资", "发布", "创始人", "股权", "营收", "并购", "上市"].contains { text.contains($0) }
+    }
+
+    private func replayUncovered(audit: Bool = false) {
+        guard !stoppingDiscovery, meetingEndedAt != nil, !replayRunning,
+              audit || (!deferredDiscovery.isEmpty && discoveryQueue.count < 200),
+              let archive = meetingArchive else { return }
+        let session = meetingID
+        replayRunning = true
+        Task {
+            await archive.settle()
+            let rows = await Task.detached(priority: .utility) {
+                let uncovered = MeetingArchive.recentSubtitles(in: archive.directory, complete: true, uncoveredOnly: true)
+                var important = [CommittedSubtitle](), rest = [CommittedSubtitle]()
+                for row in uncovered {
+                    if Self.priorityDiscovery(row.originalText) { important.append(row) }
+                    else { rest.append(row) }
+                }
+                return (ordered: important + rest, priorityCount: important.count)
+            }.value
+            guard meetingID == session, !stoppingDiscovery else { return }
+            replayRunning = false
+            if audit {
+                for row in rows.ordered.prefix(rows.priorityCount) where discoveryReceipt[row.identity] != row.originalVersion &&
+                    discoveryQueue[row.identity] == nil {
+                    deferredDiscovery.insert(row.identity)
+                }
+            }
+            for row in rows.ordered where deferredDiscovery.contains(row.identity) {
+                if discoveryQueue.count >= 300 { break }
+                deferredDiscovery.remove(row.identity)
+                let latest = discoveryRow(row.identity) ?? row
+                guard discoveryReceipt[row.identity] != latest.originalVersion,
+                      discoveryQueue[row.identity] == nil else { continue }
+                translationDiscovery.removeValue(forKey: row.identity)
+                let key = DiscoveryAttemptKey(meeting: session, identity: row.identity, version: latest.originalVersion)
+                discoveryAttempts.removeValue(forKey: key)
+                enqueueDiscovery(latest)
+            }
+            archive.record("discoveryReplay", ["pending": discoveryQueue.count, "deferred": deferredDiscovery.count])
+        }
+    }
+
     private func publishResearchHints(_ hints: [SubtitleTranslationClient.ResearchHint], request: TranslationRequest,
                                       completed: Bool = true) {
-        guard let subtitle = state.committedSubtitles.first(where: {
-                  $0.identity == request.identity && $0.originalVersion == request.sourceOriginalVersion
-              }), subtitle.originalText == request.sourceText else { return }
+        guard let subtitle = discoveryRow(request.identity),
+              subtitle.originalVersion == request.sourceOriginalVersion,
+              subtitle.originalText == request.sourceText else { return }
         let wasDiscovered = discovered[request.identity] == request.sourceOriginalVersion
         if completed {
             let evidenceIdentities = Set(hints.flatMap { $0.captionEvidence?.map(\.identity) ?? [] })
@@ -1617,6 +1694,12 @@ final class SubtitleStore: ObservableObject {
                 discovered = discovered.filter { retained.contains($0.key) }
                 completedResearchSelections.retain(identities: retained)
             }
+            if discoveryReceipt[request.identity] != request.sourceOriginalVersion {
+                meetingArchive?.record("discoveryReceipt", ["generation": String(request.identity.generation),
+                    "segmentID": request.identity.segmentID, "revision": String(request.sourceOriginalVersion)])
+            }
+            discoveryReceipt[request.identity] = request.sourceOriginalVersion
+            deferredDiscovery.remove(request.identity)
             discovered[request.identity] = request.sourceOriginalVersion
         }
         guard !wasDiscovered else { return }
@@ -1649,7 +1732,7 @@ final class SubtitleStore: ObservableObject {
         _ subtitle: CommittedSubtitle, uncoveredTexts: [String]? = nil,
         retainedHints: [SubtitleTranslationClient.ResearchHint] = [], recentContext: [String] = []
     ) {
-        guard let config = researchConfiguration else { return }
+        guard !stoppingDiscovery, let config = researchConfiguration else { return }
         if subtitle.identity.generation == state.generation,
            let current = state.committedSubtitles.first(where: {
                $0.identity == subtitle.identity && $0.originalVersion == subtitle.originalVersion
@@ -1676,10 +1759,14 @@ final class SubtitleStore: ObservableObject {
             existing.retainedHints = Self.mergeResearchHints(existing.retainedHints, retained)
             existing.recentContext = Self.uniqueStrings(existing.recentContext + recentContext)
             discoveryQueue[subtitle.identity] = existing
-        } else if discoveryQueue.count < SubtitleState.committedHistoryLimit {
+        } else if discoveryQueue.count < 300 || discoveryQueue[subtitle.identity] != nil {
             discoveryQueue[subtitle.identity] = QueuedResearchDiscovery(
                 subtitle: subtitle, uncoveredTexts: texts, retainedHints: retained, recentContext: recentContext
             )
+        } else {
+            deferredDiscovery.insert(subtitle.identity)
+            meetingArchive?.record("discoveryDeferred", ["pending": discoveryQueue.count])
+            return
         }
         guard discoveryTask == nil, discoveryQueue[subtitle.identity]?.subtitle.originalVersion == subtitle.originalVersion else { return }
         let session = meetingID
@@ -1688,7 +1775,12 @@ final class SubtitleStore: ObservableObject {
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 guard let self, self.meetingID == session else { return }
 
-                let rows = self.state.committedSubtitles
+                if self.recognitionUnderPressure { continue }
+                let live = self.state.committedSubtitles
+                let liveIDs = Set(live.map(\.identity))
+                let older = self.discoveryQueue.values.filter { !liveIDs.contains($0.subtitle.identity) }
+                    .sorted { $0.queuedAt < $1.queuedAt }.map(\.subtitle)
+                let rows = older + live
                 let currentVersions = Dictionary(uniqueKeysWithValues: rows.map { ($0.identity, $0.originalVersion) })
                 self.discoveryQueue = self.discoveryQueue.filter {
                     currentVersions[$0.key] == $0.value.subtitle.originalVersion
@@ -1703,6 +1795,7 @@ final class SubtitleStore: ObservableObject {
                           self.discoveryRetryAt[attemptKey].map({ $0 <= now }) ?? true else { return nil }
                     return work
                 }.prefix(10))
+                self.replayUncovered()
                 if batch.isEmpty {
                     if self.discoveryQueue.isEmpty {
                         self.discoveryTask = nil
@@ -1711,7 +1804,7 @@ final class SubtitleStore: ObservableObject {
                     continue
                 }
                 if let first = batch.first, self.meetingEndedAt == nil, self.state.source != nil,
-                   batch.count < 10, now.timeIntervalSince(first.queuedAt) < 20 {
+                   batch.count < 10, now.timeIntervalSince(first.queuedAt) < 8 {
                     continue
                 }
                 let startTime = batch.first?.subtitle.timing?.elapsedSeconds
@@ -1739,6 +1832,7 @@ final class SubtitleStore: ObservableObject {
                 }
 
                 let batchID = UUID().uuidString
+                let extractionStarted = ProcessInfo.processInfo.systemUptime
                 let result: Result<SubtitleTranslationClient.ResearchBatch, Error>
                 do {
                     result = .success(try await translator.extractResearchBatch(lines: source, context: context,
@@ -1747,6 +1841,10 @@ final class SubtitleStore: ObservableObject {
                     result = .failure(error)
                 }
                 guard self.meetingID == session, !Task.isCancelled else { return }
+                self.meetingArchive?.record("researchDiscovery", [
+                    "rows": window.count, "queued": self.discoveryQueue.count, "deferred": self.deferredDiscovery.count,
+                    "waitMs": Int(now.timeIntervalSince(window.first?.queuedAt ?? now) * 1000),
+                    "computeMs": Int((ProcessInfo.processInfo.systemUptime - extractionStarted) * 1000)])
                 switch result {
                 case let .success(batchResult):
                     self.discoveryContextItemLimit = SubtitleTranslationClient.contextItemLimit(
@@ -1758,8 +1856,8 @@ final class SubtitleStore: ObservableObject {
                         applicationReused: 0, modelItems: window.count, usage: nil)
                 }
 
-                let liveVersions = Dictionary(uniqueKeysWithValues: self.state.committedSubtitles.map {
-                    ($0.identity, $0.originalVersion)
+                let liveVersions = Dictionary(uniqueKeysWithValues: window.compactMap { item in
+                    self.discoveryRow(item.subtitle.identity).map { ($0.identity, $0.originalVersion) }
                 })
                 for (index, work) in window.enumerated() {
                     let subtitle = work.subtitle
@@ -1811,15 +1909,17 @@ final class SubtitleStore: ObservableObject {
                             self.discoveryRetryAt[key] = Date().addingTimeInterval(3)
                             continue
                         }
+                        self.publishResearchHints(Self.mergeResearchHints(latest.retainedHints, newHints), request: request)
                         self.discoveryQueue.removeValue(forKey: subtitle.identity)
                         self.discoveryRetryAt.removeValue(forKey: key)
-                        self.publishResearchHints(Self.mergeResearchHints(latest.retainedHints, newHints), request: request)
                     case .failure:
                         if self.discoveryAttempts[key, default: 0] < 2 {
                             self.discoveryRetryAt[key] = Date().addingTimeInterval(3)
                         } else {
-                            self.discoveryQueue.removeValue(forKey: subtitle.identity)
+                            if self.meetingEndedAt == nil { self.deferredDiscovery.insert(subtitle.identity) }
+                            self.meetingArchive?.record("discoveryExhausted", ["segmentID": subtitle.identity.segmentID])
                             self.discoveryRetryAt.removeValue(forKey: key)
+                            defer { self.discoveryQueue.removeValue(forKey: subtitle.identity) }
                             let partial = latest.retainedHints.filter { subtitle.originalText.contains($0.mention) }
                             if !partial.isEmpty {
                                 self.publishResearchHints(partial, request: request, completed: false)

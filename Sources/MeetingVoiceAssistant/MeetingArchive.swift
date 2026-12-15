@@ -340,7 +340,8 @@ final class MeetingArchive: @unchecked Sendable {
         }
     }
 
-    static func recentSubtitles(in directory: URL, complete: Bool = false) -> [CommittedSubtitle] {
+    static func recentSubtitles(in directory: URL, complete: Bool = false, uncoveredOnly: Bool = false) -> [CommittedSubtitle] {
+        var receipts = [SubtitleSegmentIdentity: UInt64]()
         guard let journal = try? FileHandle(forReadingFrom: directory.appending(path: "events.jsonl")) else { return [] }
         defer { try? journal.close() }
         guard let end = try? journal.seekToEnd() else { return [] }
@@ -355,6 +356,10 @@ final class MeetingArchive: @unchecked Sendable {
                   let generation = event.payload["generation"].flatMap(UInt64.init),
                   let segment = event.payload["segmentID"] else { continue }
             let identity = SubtitleSegmentIdentity(generation: generation, segmentID: segment)
+            if uncoveredOnly && event.type == "discoveryReceipt" {
+                receipts[identity] = event.payload["revision"].flatMap(UInt64.init)
+                continue
+            }
             if event.type == "liveSpeaker" {
                 rows[identity]?.speaker = event.payload["speaker"]
                 continue
@@ -378,6 +383,7 @@ final class MeetingArchive: @unchecked Sendable {
                                                correctionState: .consumed, timing: timing,
                                                speaker: event.payload["speaker"] ?? rows[identity]?.speaker)
         }
+        if uncoveredOnly { order.removeAll { receipts[$0] == rows[$0]?.originalVersion } }
         return (complete ? order : Array(order.suffix(SubtitleState.committedHistoryLimit))).compactMap { rows[$0] }
     }
 

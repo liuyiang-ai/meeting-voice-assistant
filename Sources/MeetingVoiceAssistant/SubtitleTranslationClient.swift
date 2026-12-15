@@ -346,14 +346,15 @@ final class SubtitleTranslationClient: Sendable {
     private static let researchCandidateInstructions = """
     Return only a compact JSON array of background research candidates.
     Each object has "mention" (exact contiguous text from translate, never from context), "topic"
-    (specific referent or event, preserving spoken names and event stage), and "kind" (公司, 组织, 人物, 事件, 术语).
-    Include explicitly named people, companies and organizations even if briefly mentioned.
+    (specific referent or event, preserving spoken names and event stage), and "kind" (公司, 组织, 人物, 事件, 术语, 产品, 模型, 作品).
+    Include explicitly named people, companies, organizations, product and model names, and titles of works even if briefly mentioned.
     Return one candidate per name, quoting just that name, never a sentence or a list of names.
     Skip generic roles and unsupported identities.
     Include concrete developments such as an actual signing, public listing or product release as event entries,
     even when their actors are also included as name entries. Exclude mere speculation and explicitly denied actions.
     Use [] if there are no candidates.
     For a name, topic may contain an alternate ASR spelling suggested by context for public verification only.
+    For titles, preserve series numbers. For products and models, preserve version suffixes.
     For events, include "actor" as an exact named subject and optionally "counterparty" as an exact named target
     or affected party; both must be traceable verbatim in translate or precedingContext. Include "stage" only when
     an explicit event phase is traceable there. Quote the action in mention. Resolve pronouns only when the
@@ -381,7 +382,7 @@ final class SubtitleTranslationClient: Sendable {
                 && $0.mention.rangeOfCharacter(from: .controlCharacters) == nil
                 && $0.topic.rangeOfCharacter(from: .controlCharacters) == nil
                 && !$0.topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.topic.count <= 180
-                && ["公司", "组织", "人物", "事件", "术语"].contains($0.kind)
+                && ["公司", "组织", "人物", "事件", "术语", "产品", "模型", "作品"].contains($0.kind)
         }
         guard hints.isEmpty || !valid.isEmpty else { return nil }
         let grounded: [ResearchHint] = valid.compactMap { hint in
@@ -395,7 +396,7 @@ final class SubtitleTranslationClient: Sendable {
             } else if !source.contains(hint.mention) {
                 return nil
             }
-            if ["公司", "组织", "人物"].contains(hint.kind), !source.contains(hint.mention) { return nil }
+            if hint.kind != "事件", !source.contains(hint.mention) { return nil }
             let excerpt = source.components(separatedBy: .newlines).first { $0.contains(hint.mention) } ?? source
             let candidateTopic = hint.kind == "事件" ? hint.topic : hint.mention
             hint.topicZH = validatedTopicZH(hint.topicZH, kind: hint.kind, source: excerpt, topic: candidateTopic)

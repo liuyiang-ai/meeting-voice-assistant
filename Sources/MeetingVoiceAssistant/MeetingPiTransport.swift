@@ -4,7 +4,6 @@ import OSLog
 
 struct MeetingPiTransport: Sendable {
     static let codexTimeoutSeconds = 360
-    static let doubaoTimeoutSeconds = 300
     private static let log = Logger(subsystem: "com.yiang.meeting-voice-assistant", category: "ResearchStream")
 
     struct Request: Encodable, Sendable {
@@ -16,7 +15,8 @@ struct MeetingPiTransport: Sendable {
         let prompt: String
         let tools: [String]
         let codexTimeoutSeconds = MeetingPiTransport.codexTimeoutSeconds
-        let doubaoTimeoutSeconds = MeetingPiTransport.doubaoTimeoutSeconds
+        var correctionTimeoutSeconds: Int?
+        var doubaoPolicy: MeetingResearchClient.DoubaoPolicy?
         let qmdTimeoutSeconds = MeetingResearchClient.localResearchTimeoutSeconds
     }
 
@@ -67,6 +67,16 @@ struct MeetingPiTransport: Sendable {
         observe: @escaping @MainActor @Sendable (Event) -> Void,
         tool: @escaping @MainActor @Sendable (Event) async -> Reply
     ) async throws {
+        var request = request
+        let doubaoPolicy = request.tools.contains("doubao")
+            ? try? await MeetingResearchClient().doubaoPolicy(preset: "pi") : nil
+        request.doubaoPolicy = doubaoPolicy
+        // Public search, Codex, optional single-name fallback, evidence and IPC.
+        let single = request.tools.contains("correct_research_subject")
+            ? try? await MeetingResearchClient().doubaoPolicy(preset: "single") : nil
+        let correctionSeconds = 10 + 22 + Int(single?.outer_seconds ?? 15) + 9 + 5
+        request.correctionTimeoutSeconds = correctionSeconds
+        try Task.checkCancellation()
         let manager = FileManager.default
         let home = manager.homeDirectoryForCurrentUser
         let local = home.appending(path: ".local/bin/node")
@@ -173,12 +183,12 @@ struct MeetingPiTransport: Sendable {
                             continue
                         }
                         if event.kind == "step", event.status == "running",
-                           event.name == "doubao", request.tools.contains("doubao") {
-                            await budget.allowTool(seconds: Self.doubaoTimeoutSeconds)
+                           event.name == "doubao", let doubaoPolicy {
+                            await budget.allowTool(seconds: Int(doubaoPolicy.outer_seconds), grace: 0)
                         }
                         if event.kind == "step", event.status == "running",
                            event.name == "correct_research_subject", request.tools.contains("correct_research_subject") {
-                            await budget.allowTool(seconds: 40)
+                            await budget.allowTool(seconds: correctionSeconds, grace: 40)
                         }
                         if event.kind == "delta" {
                             if let text = event.text { await answer.append(text) }
@@ -226,9 +236,9 @@ struct MeetingPiTransport: Sendable {
 
     private actor RunDeadline {
         private(set) var end = ContinuousClock.now + .seconds(155)
-        func allowTool(seconds: Int) {
+        func allowTool(seconds: Int, grace: Int = 40) {
             // Allow the bridge to report a tool timeout and Pi to finish the answer.
-            end = max(end, ContinuousClock.now + .seconds(seconds + 40))
+            end = max(end, ContinuousClock.now + .seconds(seconds + grace))
         }
     }
 

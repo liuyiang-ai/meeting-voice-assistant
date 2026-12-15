@@ -349,6 +349,8 @@ struct RecordingConnection: Sendable {
         var firstDiscardedOffset: UInt64?
         var lastDiscardedEnd: UInt64?
         var highWater = 0
+        var bufferedCounts: [Int] = []
+        var peakBufferedSamples = 0
         var lastReport = DispatchTime.now().uptimeNanoseconds
         func report() {
             diagnostics(["frames": Int(sequence), "maxReadUs": Int(maxReadNs / 1_000),
@@ -356,7 +358,7 @@ struct RecordingConnection: Sendable {
                          "discardedFrames": discardedFrames,
                          "firstDiscardedOffset": firstDiscardedOffset.map(Int.init) ?? -1,
                          "lastDiscardedEnd": lastDiscardedEnd.map(Int.init) ?? -1,
-                         "outputHighWater": highWater])
+                         "peakBufferedMs": peakBufferedSamples / 16, "outputHighWater": highWater])
         }
         defer { report() }
         while !Task.isCancelled {
@@ -380,9 +382,10 @@ struct RecordingConnection: Sendable {
                 continue
             }
             buffer.append(data)
-            while let end = buffer.firstIndex(of: 10) {
-                let item = try? decoder.decode(MeetingRecordingWorker.Frame.self, from: buffer[..<end])
-                buffer = Data(buffer[buffer.index(after: end)...])
+            var cursor = buffer.startIndex
+            while let end = buffer[cursor...].firstIndex(of: 10) {
+                let item = try? decoder.decode(MeetingRecordingWorker.Frame.self, from: buffer[cursor..<end])
+                cursor = buffer.index(after: end)
                 if item == nil && mayStartInPartialLine { mayStartInPartialLine = false; continue }
                 mayStartInPartialLine = false
                 guard let item, item.offset >= 0, item.offset < Int(UInt32.max / 4),
@@ -406,8 +409,17 @@ struct RecordingConnection: Sendable {
                 sequence += 1
                 switch output.yield(frame) {
                 case let .enqueued(remaining):
-                    if remaining <= 24 { highWater = max(highWater, 24 - remaining) }
+                    if remaining <= 24 {
+                        let buffered = 24 - remaining
+                        highWater = max(highWater, buffered)
+                        bufferedCounts.append(item.count)
+                        if bufferedCounts.count > buffered { bufferedCounts.removeFirst(bufferedCounts.count - buffered) }
+                        peakBufferedSamples = max(peakBufferedSamples, bufferedCounts.reduce(0, +))
+                    }
                 case let .dropped(discarded):
+                    if !bufferedCounts.isEmpty { bufferedCounts.removeFirst() }
+                    bufferedCounts.append(item.count)
+                    peakBufferedSamples = max(peakBufferedSamples, bufferedCounts.reduce(0, +))
                     discardedSamples += discarded.samples.count
                     discardedFrames += 1
                     if firstDiscardedOffset == nil { firstDiscardedOffset = discarded.sampleOffset }
@@ -422,6 +434,7 @@ struct RecordingConnection: Sendable {
                     lastReport = end
                 }
             }
+            if cursor != buffer.startIndex { buffer = Data(buffer[cursor...]) }
             guard buffer.count < 1024 else { throw MeetingRecordingWorker.Failure(message: "录音采样索引不完整。") }
         }
         try Task.checkCancellation()

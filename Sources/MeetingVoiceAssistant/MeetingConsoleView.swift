@@ -45,29 +45,12 @@ struct MeetingConsoleView: View {
     @State private var researchPane: MeetingResearchPane = .research
     @State private var termCorrection: SelectedTermCorrection?
     @State private var correctionError: String?
+    @State private var paragraphCache = CaptionParagraphCache()
 
     private let liveAnchor = "meeting-console-live-anchor"
 
-    private var visibleCommittedSubtitles: [CommittedSubtitle] {
-        (subtitleStore.olderSubtitles + subtitleStore.state.committedSubtitles).filter { subtitle in
-            !subtitle.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-    }
-
     private var visibleParagraphs: [[CommittedSubtitle]] {
-        var paragraphs: [[CommittedSubtitle]] = []
-        for subtitle in visibleCommittedSubtitles {
-            if let previous = paragraphs.last,
-               previous.count < 4,
-               previous.first?.identity.generation == subtitle.identity.generation,
-               previous.first?.speaker == subtitle.speaker,
-               previous.reduce(subtitle.originalText.count, { $0 + $1.originalText.count }) <= 260 {
-                paragraphs[paragraphs.count - 1].append(subtitle)
-            } else {
-                paragraphs.append([subtitle])
-            }
-        }
-        return paragraphs
+        paragraphCache.paragraphs(older: subtitleStore.olderSubtitles, current: subtitleStore.state.committedSubtitles)
     }
 
     private var visibleTemporarySubtitle: TemporarySubtitle? {
@@ -324,7 +307,7 @@ struct MeetingConsoleView: View {
             ZStack {
                 MeetingResearchSidebar(store: research, selectedID: $selectedResearch, revealRequest: researchRevealRequest) { item in
                     if let origin = item.origin,
-                       visibleCommittedSubtitles.contains(where: { $0.identity == origin }) {
+                       visibleParagraphs.contains(where: { $0.contains { $0.identity == origin } }) {
                         followsLive = false
                         requestedSubtitle = origin
                     }

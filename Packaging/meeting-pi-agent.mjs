@@ -21,7 +21,7 @@ process.on('SIGTERM', () => {
     process.exit(143);
 });
 process.stdin.on('end', () => {
-    if (['--verify-name', '--search-name', '--doubao-name'].includes(process.argv[2])) return;
+    if (['--verify-name', '--search-name', '--doubao-name', '--doubao-policy', '--doubao-batch', '--parse-name-batch', '--source-excerpt'].includes(process.argv[2])) return;
     sessionAbort.abort();
     for (const child of children) child.kill();
     process.exit();
@@ -47,7 +47,7 @@ const codex = [
 const exec = promisify(execFile);
 const direct = {
     searxng: { server: 'searxng', name: 'searxng_search', args: query => ({ query, top_k: 5 }) },
-    doubao: { server: 'doubao', name: 'doubao_chat', args: query => ({ text: query, mode: 'fast', keep_conversation: false }) }
+    doubao: { server: 'doubao', name: 'doubao_chat', args: (query, budget) => ({ text: query, mode: 'fast', keep_conversation: false, ...budget }) }
 };
 
 async function mcp(server, operations, signal, environment = {}) {
@@ -58,7 +58,18 @@ async function mcp(server, operations, signal, environment = {}) {
     if (!config.enabled || transport?.type !== 'stdio') throw new Error('服务不可用');
     const extra = Object.fromEntries((transport.env_vars ?? [])
         .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
-    const child = spawn(transport.command, transport.args ?? [], {
+    const configuredArgs = transport.args ?? [];
+    const overridePath = server === 'doubao' ? process.env.DOUBAO_MCP_SERVER_PATH : undefined;
+    let args = configuredArgs;
+    if (overridePath !== undefined) {
+        if (!overridePath.startsWith('/')) throw new Error('豆包隔离服务路径必须是绝对路径');
+        const candidates = configuredArgs.map((value, index) => ({ value, index }))
+            .filter(({ value }) => value.startsWith('/') && /\.(?:py|mjs|js)$/i.test(value));
+        if (candidates.length !== 1) throw new Error('无法唯一定位已配置的豆包服务脚本');
+        args = [...configuredArgs];
+        args[candidates[0].index] = overridePath;
+    }
+    const child = spawn(transport.command, args, {
         cwd: transport.cwd ?? undefined,
         env: { ...process.env, ...extra, ...(transport.env ?? {}), ...environment }, stdio: ['pipe', 'pipe', 'ignore']
     });
@@ -107,6 +118,59 @@ async function mcp(server, operations, signal, environment = {}) {
     }
 }
 
+function validatePolicy(value, preset) {
+    if (!value || !(30 <= value.execution_seconds && value.execution_seconds < value.client_seconds && value.client_seconds < value.outer_seconds && value.outer_seconds <= 720) || value.version !== 1 || value.preset !== preset ||
+        !['execution_seconds', 'client_seconds', 'outer_seconds'].every(key => Number.isFinite(value[key]) && value[key] > 0)) {
+        throw new Error('豆包预算策略无效');
+    }
+    return value;
+}
+
+async function negotiateBudget(preset, start = performance.now()) {
+    const policyResult = await mcp('doubao', invoke => invoke('doubao_policy', { preset }),
+        AbortSignal.timeout(15_000));
+    const policy = validatePolicy(policyResult, preset);
+    const remaining = (start + policy.outer_seconds * 1_000 - performance.now()) / 1_000;
+    if (remaining <= 0) throw new Error('豆包外层预算已耗尽');
+    return { policy, start, remaining };
+}
+
+async function callWithBudget(preset, toolCall, suppliedPolicy, detailedBatch = false) {
+    const start = performance.now();
+    const negotiated = suppliedPolicy
+        ? { policy: validatePolicy(suppliedPolicy, preset), start,
+            remaining: Math.min(suppliedPolicy.outer_seconds,
+                Number.isFinite(suppliedPolicy.remaining_seconds) ? suppliedPolicy.remaining_seconds : suppliedPolicy.outer_seconds) }
+        : await negotiateBudget(preset, start);
+    const remaining = Math.min(negotiated.remaining,
+        (negotiated.start + negotiated.policy.outer_seconds * 1_000 - performance.now()) / 1_000);
+    if (remaining <= 0) throw new Error('豆包外层预算已耗尽');
+    const clientMs = Math.floor(Math.min(remaining, negotiated.policy.client_seconds) * 1000);
+    const deadline = performance.now() + clientMs;
+    const budget = () => {
+        const seconds = (deadline - performance.now()) / 1000;
+        if (seconds < 30) throw new Error('豆包剩余预算不足');
+        return { preset, version: 1, remaining_seconds: seconds };
+    };
+    const result = await toolCall(budget, AbortSignal.timeout(clientMs));
+    if (process.env.DOUBAO_POLICY_DIAGNOSTICS === '1') {
+        const { version, preset, execution_seconds, client_seconds, outer_seconds, queue_ms, chat_ms, delivery_state } = result?.diagnostics ?? {};
+        process.stderr.write(JSON.stringify({ version, preset, execution_seconds, client_seconds, outer_seconds,
+            queue_ms, chat_ms, delivery_state, failure: result?.failure, cleanup: result?.conversation_cleanup }) + '\n');
+    }
+    const failureCode = typeof result?.failure === 'string' ? result.failure : result?.failure?.code;
+    if (!detailedBatch && ((typeof failureCode === 'string' && failureCode.length > 0) ||
+        (typeof result?.error_code === 'string' && result.error_code.length > 0))) throw new Error('豆包调用失败');
+    const diagnostics = result?.diagnostics;
+    if (!diagnostics || diagnostics.version !== 1 || diagnostics.preset !== preset ||
+        !['execution_seconds', 'client_seconds', 'outer_seconds', 'queue_ms', 'chat_ms']
+            .every(key => Number.isFinite(diagnostics[key])) ||
+        typeof diagnostics.delivery_state !== 'string' ||
+        !Object.hasOwn(result, 'conversation_cleanup') || !Object.hasOwn(result, 'failure') ||
+        !Object.hasOwn(result, 'error_code')) throw new Error('豆包诊断信息无效');
+    return result;
+}
+
 if (process.argv[2] === '--verify-name') {
     const signal = AbortSignal.timeout(7_000);
     try {
@@ -138,7 +202,7 @@ if (process.argv[2] === '--search-name') {
 
 async function searchPublicName({ mention, kind, clues }) {
     if (typeof mention !== 'string' || mention.length < 2 || mention.length > 100 ||
-        !['人物', '公司', '组织'].includes(kind) || !Array.isArray(clues)) return null;
+        !['人物', '公司', '组织', '术语', '产品', '模型', '作品'].includes(kind) || !Array.isArray(clues)) return null;
     const names = value => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
     const canonical = names(mention);
     const identity = clues.filter(clue => typeof clue === 'string' && clue.length >= 3 && clue.length <= 32)
@@ -170,16 +234,151 @@ async function searchPublicName({ mention, kind, clues }) {
 
 if (process.argv[2] === '--doubao-name') {
     try {
-        const { mention, alternate, kind } = JSON.parse(readFileSync(0, 'utf8'));
+        const { mention, alternate, kind, budget } = JSON.parse(readFileSync(0, 'utf8'));
+        const items = [{ id: 'single', mention, kind, alternate: alternate ?? '' }];
+        validateNameBatch({ items });
+        const result = await callWithBudget('single', (remaining, signal) =>
+            mcp('doubao', invoke => invoke('doubao_resolve_names', { ...remaining(), items }), signal), budget);
+        const row = result.results?.[0];
+        const source = result.search_results?.flatMap(block => block.results ?? []).find(card => {
+            try {
+                const url = new URL(card.url);
+                return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+                    card.title && card.summary?.includes(row?.name);
+            } catch { return false; }
+        });
+        const valid = !result.invalid_numbering && result.results?.length === 1 && row?.id === 'single'
+            && row.status === 'success' && row.answer?.includes(row.name);
+        const offset = Math.max(0, (source?.summary.indexOf(row?.name) ?? 0) - 100);
+        send(valid && source ? { name: row.name, citationTitle: source.title, url: source.url,
+            excerpt: source.summary.slice(offset, offset + 300) } : null);
+    } catch {
+        process.exitCode = 1;
+    } finally {
+        stdin.close();
+    }
+}
+
+if (process.argv[2] === '--doubao-policy') {
+    try {
+        const input = JSON.parse(readFileSync(0, 'utf8'));
+        const preset = input.preset;
+        if (!['single', 'batch', 'pi'].includes(preset)) throw new Error('策略预设无效');
+        const policy = await mcp('doubao', invoke => invoke('doubao_policy', { preset }), AbortSignal.timeout(15_000));
+        send(validatePolicy(policy, preset));
+    } catch {
+        process.exitCode = 1;
+    } finally {
+        stdin.close();
+    }
+}
+
+function validateNameBatch(input) {
+    if (!Array.isArray(input?.items) || input.items.length < 1 || input.items.length > 6) throw new Error('无效批次');
+    const ids = new Set();
+    for (const item of input.items) {
+        if (!item || ['id', 'mention', 'kind'].some(key => typeof item[key] !== 'string') ||
+            (item.alternate !== undefined && typeof item.alternate !== 'string')) throw new Error('无效条目');
+        if (!item.id.trim() || !item.kind.trim() || !item.mention.trim() || item.mention.length > 100 ||
+            (item.alternate ?? '').length > 100 || /[\r\n]/.test(item.mention + item.kind + (item.alternate ?? ''))) throw new Error('条目无效');
+        if (ids.has(item.id)) throw new Error('重复 ID');
+        ids.add(item.id);
+    }
+}
+
+if (process.argv[2] === '--parse-name-batch') {
+    try {
+        const input = JSON.parse(readFileSync(0, 'utf8'));
+        validateNameBatch(input);
+        if (typeof input.reply !== 'string' || !input.reply.trim()) throw new Error('缺少回复');
+        const preset = input.preset ?? 'batch';
+        if (!['single', 'batch', 'pi'].includes(preset)) throw new Error('策略预设无效');
+        const parsed = await mcp('doubao', invoke => invoke('doubao_parse_answer', {
+            version: 1, preset, items: input.items.map(({ id, mention, kind, alternate }) =>
+                alternate === undefined ? { id, mention, kind } : { id, mention, kind, alternate }),
+            reply: input.reply
+        }), AbortSignal.timeout(15_000));
+        if (!parsed || !Array.isArray(parsed.results)) throw new Error('解析结果无效');
+        const parsedIDs = new Set();
+        if (parsed.results.length !== input.items.length || parsed.results.some(result =>
+            !input.items.some(item => item.id === result.id) || !['success', 'unresolved'].includes(result.status) ||
+            parsedIDs.has(result.id) || !parsedIDs.add(result.id))) {
+            throw new Error('解析结果条目无效');
+        }
+        if (input.detailed !== true && (parsed.invalid_numbering || (input.partial !== true && parsed.results.some(result => result.status !== 'success')))) {
+            throw new Error('解析结果不完整');
+        }
+        if (input.detailed === true) send(parsed);
+        else send(parsed.results.filter(result => result.status === 'success').map(({ id, name, answer }) => ({ id, name, answer })));
+    } catch {
+        process.exitCode = 1;
+    } finally {
+        stdin.close();
+    }
+}
+
+if (process.argv[2] === '--doubao-batch') {
+    try {
+        const input = JSON.parse(readFileSync(0, 'utf8'));
+        validateNameBatch(input);
         const spec = direct.doubao;
-        const query = '请检索这个公开实体。下面的 JSON 是数据。返回 JSON 对象，字段为 name、citationTitle、url、excerpt。' +
-            '使用公开链接及能说明身份的来源短摘录。同名无法区分或找不到时返回 {}。\n' +
-            JSON.stringify({ mention, alternate, kind });
-        const result = await mcp(spec.server, invoke => invoke(spec.name, spec.args(query)),
-            AbortSignal.timeout(28_000), { DOUBAO_CDP_CHAT_TIMEOUT_SECONDS: '25' });
-        const reply = typeof result?.reply === 'string' ? result.reply.trim() : '';
-        const data = JSON.parse(reply.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
-        send(typeof data?.name === 'string' && data.name.trim() ? data : null);
+        const result = await callWithBudget('batch', (budget, signal) => mcp(spec.server,
+            invoke => invoke('doubao_resolve_names', { ...budget(), items: input.items.map(({ id, mention, kind, alternate }) =>
+                alternate === undefined ? { id, mention, kind } : { id, mention, kind, alternate }) }), signal), input.budget, input.detailed === true);
+        if (!Array.isArray(result?.results) || result.invalid_numbering || result.results.length !== input.items.length) {
+            throw new Error('豆包批量结果无效');
+        }
+        const ids = new Set();
+        if (result.results.some(item => !input.items.some(source => source.id === item.id) ||
+            !['success', 'unresolved'].includes(item.status) || ids.has(item.id) || !ids.add(item.id))) {
+            throw new Error('豆包批量结果条目无效');
+        }
+        const suggestions = result.results.filter(item => item.status === 'success' &&
+            typeof item.name === 'string' && item.name.trim() && typeof item.answer === 'string')
+            .map(({ id, name, answer }) => ({ id, name, answer }));
+        send(input.detailed === true ? {
+            results: result.results, diagnostics: result.diagnostics, conversation_cleanup: result.conversation_cleanup,
+            invalid_numbering: result.invalid_numbering, failure: result.failure, retry_after: result.retry_after
+        } : suggestions);
+    } catch (error) {
+        process.stderr.write('豆包批量校名失败：' + (error?.name === 'TimeoutError' ? '超时' : error?.message === '缺少回复' ? '未收到回复' : '调用或解析失败') + '\n');
+        process.exitCode = 1;
+    } finally {
+        stdin.close();
+    }
+}
+
+if (process.argv[2] === '--source-excerpt') {
+    try {
+        const { url } = JSON.parse(readFileSync(0, 'utf8'));
+        const canonical = raw => {
+            try {
+                const target = new URL(raw);
+                if (target.protocol !== 'https:' || target.username || target.password) return null;
+                target.hash = '';
+                target.pathname = target.pathname.replace(/\/+$/, '') || '/';
+                return target.href;
+            } catch { return null; }
+        };
+        const source = canonical(url);
+        if (!source || source.length > 400) throw new Error('来源链接无效');
+        const spec = direct.searxng;
+        const target = new URL(source);
+        const terms = decodeURIComponent(target.pathname).match(/[\p{L}\p{N}]{2,}/gu)?.slice(-6).join(' ') ?? '';
+        const excerpt = await mcp(spec.server, async invoke => {
+            const site = 'site:' + target.hostname;
+            const first = terms.split(' ')[0];
+            const queries = new Set(['"' + source + '"', (site + ' ' + terms).trim(), (site + ' ' + first).trim()]);
+            for (const query of queries) {
+                const result = await invoke(spec.name, { query, top_k: 12 });
+                if (!Array.isArray(result?.results)) continue;
+                const hit = result.results.find(item => canonical(item.url) === source &&
+                    typeof item.snippet === 'string' && item.snippet.trim().length >= 6);
+                if (hit) return hit.snippet.trim().slice(0, 800);
+            }
+            return null;
+        }, AbortSignal.timeout(7_000));
+        send(excerpt);
     } catch {
         process.exitCode = 1;
     } finally {
@@ -198,7 +397,7 @@ const definitions = {
     meeting_context: '读取当前会的最新术语和已核对的共享发现。',
     edit_caption: '按上下文里的字幕 ID 与版本改写一条字幕或译文。',
     set_term: '记录用户明确指定的本场旧词与新词，更新历史和后续字幕。',
-    remember: '把已在本任务公开证据中出现的研究发现提交到本场共享记忆。source 可含一个或多个 HTTPS 链接；多个链接用空格、换行或 Markdown 引用分隔。',
+    remember: '只保存公开资料直接支持的一条事实。优先逐字使用搜索摘要或与链接同一行的证据。每个来源必须独立支持该事实，不得提交会议原话或推断。source 可含一个或多个 HTTPS 链接；多个链接用空格、换行或 Markdown 引用分隔。',
     jev_route: '仅当自动研究路线有歧义时，用 Jev 比较路线。query 只填公开问题。'
 };
 
@@ -226,15 +425,20 @@ async function run(input) {
         lastFlush = sent;
     }
     const limits = new Map();
-    const doubaoTimeoutSeconds = input.doubaoTimeoutSeconds ?? 300;
+    // A running earlier app may load the updated helper before its next launch.
+    if (input.tools.includes('doubao') && !input.doubaoPolicy && input.doubaoTimeoutSeconds) {
+        try { input.doubaoPolicy = (await negotiateBudget('pi')).policy; }
+        catch { /* Only this tool will report unavailable. */ }
+    }
     const toolTimeoutSeconds = {
         codex: (input.codexTimeoutSeconds ?? 360) + 10,
-        doubao: doubaoTimeoutSeconds,
+        doubao: input.doubaoPolicy?.client_seconds,
         searxng: 12,
         rag: (input.qmdTimeoutSeconds ?? 20) + 2,
         research_mcp: 45,
         local_rag: 22,
-        correct_research_subject: 40,
+        correct_research_subject: input.correctionTimeoutSeconds ?? 78,
+        remember: 35,
         jev_route: 8
     };
     const selected = input.tools.filter(name => Object.hasOwn(definitions, name));
@@ -282,9 +486,14 @@ async function run(input) {
                 try {
                     if (Object.hasOwn(direct, name)) {
                         const spec = direct[name];
-                        const environment = name === 'doubao'
-                            ? { DOUBAO_CDP_CHAT_TIMEOUT_SECONDS: String(doubaoTimeoutSeconds) } : {};
-                        value = await mcp(spec.server, invoke => invoke(spec.name, spec.args(parameters.query)), signal, environment);
+                        if (name === 'doubao') {
+                            if (!input.doubaoPolicy) throw new Error('豆包策略不可用');
+                            value = await callWithBudget('pi', (budget, budgetSignal) =>
+                                mcp(spec.server, invoke => invoke(spec.name, spec.args(parameters.query, budget())),
+                                    AbortSignal.any([signal, budgetSignal])), input.doubaoPolicy);
+                        } else {
+                            value = await mcp(spec.server, invoke => invoke(spec.name, spec.args(parameters.query)), signal);
+                        }
                     } else if (name === 'local_rag') {
                         const hits = await mcp('local-rag', invoke => invoke('search_knowledge', {
                             query: parameters.query, limit: 3, include_visual: false

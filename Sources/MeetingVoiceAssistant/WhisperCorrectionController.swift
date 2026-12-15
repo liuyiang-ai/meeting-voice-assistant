@@ -260,8 +260,12 @@ final class WhisperCorrectionController: ObservableObject {
         }
     }
 
+    private var drainingEpoch: UUID?
+
     func finish(language: SubtitleLanguage?, timeout: Duration? = nil) async {
         let epoch = token
+        drainingEpoch = epoch
+        defer { if drainingEpoch == epoch { drainingEpoch = nil } }
         await withTaskCancellationHandler {
             closeGroup(language: language)
             guard !queued.isEmpty || inProgressEnd != nil else { return }
@@ -394,6 +398,10 @@ final class WhisperCorrectionController: ObservableObject {
             }
             guard let client else { return }
             while token == epoch {
+                if drainingEpoch != epoch && store.recognitionUnderPressure && store.hasOpenMeeting {
+                    try await Task.sleep(for: .milliseconds(300))
+                    continue
+                }
                 pruneStaleQueuedJobs()
                 let ends = queued.map { $0.targets.last?.audioRange.upperBound ?? Int.min }
                 guard let index = Self.newestFirstIndex(in: ends) else { break }

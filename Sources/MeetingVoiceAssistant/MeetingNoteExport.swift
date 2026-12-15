@@ -114,6 +114,7 @@ enum MeetingNoteExport {
         let journal = try Data(contentsOf: directory.appending(path: "events.jsonl"))
         var terms: [String] = []
         var olderReports: [String] = []
+        var recovered: [Int: String] = [:]
         for line in journal.split(separator: 10) {
             guard let event = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
                   let type = event["type"] as? String, let payload = event["payload"] as? [String: Any] else { continue }
@@ -121,6 +122,9 @@ enum MeetingNoteExport {
                 let after = payload["after"] as? String ?? payload["restored"] as? String ?? ""
                 let action = type == "userTermUndo" ? "撤销" : type == "userTermSingle" ? "仅更正选区" : "本场更正"
                 terms.append("- \(event["time"] as? String ?? "") · \(action) · \(before) → \(after)")
+            }
+            if type == "qwenRecoveredText", let offset = payload["start"] as? Int, let text = payload["text"] as? String {
+                recovered[offset] = text
             }
             if type == "publicResearch", let report = payload["result"] as? [String: Any],
                let text = report["summary"] as? String {
@@ -156,7 +160,13 @@ enum MeetingNoteExport {
         let frontmatter = "---\n" + attributes.joined(separator: "\n") + "\n---"
         let research = reports.isEmpty ? "暂无研究结果。" : reports.joined(separator: "\n\n")
         let corrections = terms.isEmpty ? "暂无术语纠正。" : terms.joined(separator: "\n")
-        let transcript = captions.joined(separator: "\n\n")
+        var transcript = captions.joined(separator: "\n\n")
+        if !recovered.isEmpty {
+            transcript += "\n\n## 会后补转写（录音时间）\n\n" + recovered.keys.sorted().map { offset in
+                let t = offset / 16_000
+                return String(format: "**%02d:%02d:%02d** ", t / 3600, t / 60 % 60, t % 60) + (recovered[offset] ?? "")
+            }.joined(separator: "\n\n")
+        }
         return "\(frontmatter)\n\n## 研究结果\n\n\(research)\n\n## 术语纠正\n\n\(corrections)\n\n## 字幕\n\n\(transcript)"
     }
 

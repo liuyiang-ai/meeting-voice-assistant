@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MeetingCore
 import SwiftUI
+import OSLog
 
 @MainActor
 final class MeetingResearchStore: ObservableObject {
@@ -17,6 +18,8 @@ final class MeetingResearchStore: ObservableObject {
         var importance: Int? = nil
         var origin: SubtitleSegmentIdentity?
         var original: String
+        var firstMention: SubtitleSegmentIdentity?
+        var recentMentions: [SubtitleSegmentIdentity]?
         var captionEvidence: [SubtitleTranslationClient.ResearchHint.CaptionEvidence]? = nil
         var subjectOptions: [String] = []
         var observedAt = Date()
@@ -30,6 +33,12 @@ final class MeetingResearchStore: ObservableObject {
         var requiresNameVerification = false
         var nameCheckSource: MeetingResearchClient.NameMatch?
         var originalMention: String?
+        var suggestedName: String?
+        var suggestedAliases: [String]?
+        var suggestedSources: [String]?
+        var lastNameOutcome: String?
+        var lastLookupKey: String?
+        var relatedMentions: [String]?
         var verifiedMentions: [String: MeetingResearchClient.NameMatch] = [:]
         var alternateSpelling: String?
         var nameClues: [String] = []
@@ -44,6 +53,15 @@ final class MeetingResearchStore: ObservableObject {
         var local: [MeetingResearchClient.LocalMatch]?
         var publicError: String?
         var localError: String?
+
+        mutating func recordMention(_ identity: SubtitleSegmentIdentity) {
+            firstMention = firstMention ?? origin ?? identity
+            var recent = recentMentions ?? []
+            guard recent.last != identity else { return }
+            recent.removeAll { $0 == identity }
+            recent.append(identity)
+            recentMentions = Array(recent.suffix(12))
+        }
     }
 
     private struct Mention: Hashable {
@@ -87,10 +105,16 @@ final class MeetingResearchStore: ObservableObject {
     private var persistence: AnyCancellable?
     private static let candidateStorage = DispatchQueue(label: "meeting.research.candidates", qos: .utility)
     private var nameQueue: [UUID] = []
+    private var saveTask: Task<Void, Never>?
+    private var pendingSave: URL?
+    private var meetingEnd: AnyCancellable?
+    private var budget = LookupBudget()
+    private nonisolated static let log = Logger(subsystem: "MeetingVoiceAssistant", category: "Research")
+    static let nameKinds = ["人物", "公司", "组织", "产品", "模型", "作品", "术语"]
     private var nameTask: Task<Void, Never>?
     private var nameEvidenceTask: Task<Void, Never>?
     private var isSettlingForExit = false
-    private var nameAttempts: [String: Int] = [:]
+    private var completedSearches = Set<String>()
     private var verifiedSpellings: [String: MeetingResearchClient.NameMatch] = [:]
     private var topicLabelQueue: [UUID] = []
     private var topicLabelAttempts: [UUID: String] = [:]
@@ -149,24 +173,58 @@ final class MeetingResearchStore: ObservableObject {
         meetings = subtitles.$meetingID.dropFirst().sink { [weak self] id in
             self?.reset(for: id)
         }
-        persistence = $candidates.dropFirst().sink { [weak self] rows in
+        persistence = $candidates.dropFirst().sink { [weak self] _ in
             guard let self, let directory = self.subtitles?.meetingArchive?.directory,
                   directory.lastPathComponent == self.meetingID.uuidString else { return }
-            Self.candidateStorage.async {
-                if let data = try? JSONEncoder().encode(rows) {
-                    try? data.write(to: directory.appending(path: "research-candidates.json"), options: .atomic)
-                }
+            self.pendingSave = directory
+            guard self.saveTask == nil else { return }
+            self.saveTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                self?.flushSave()
             }
         }
+        meetingEnd = subtitles.$meetingEndedAt.sink { [weak self] end in
+            if end != nil { self?.flushSave() }
+        }
         agent?.research = self
+    }
+
+    private func flushSave(completion: (@Sendable (Bool) -> Void)? = nil) {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let directory = pendingSave else { completion?(false); return }
+        let rows = candidates
+        pendingSave = nil
+        let archive = subtitles?.meetingArchive
+        Self.candidateStorage.async {
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                let data = try JSONEncoder().encode(rows)
+                try data.write(to: directory.appending(path: "research-candidates.json"), options: .atomic)
+                if archive?.directory == directory {
+                    archive?.record("candidateSave", ["rows": rows.count, "bytes": data.count,
+                        "writeMs": Int((ProcessInfo.processInfo.systemUptime - started) * 1000)])
+                }
+                completion?(true)
+            } catch {
+                completion?(false)
+                Self.log.error("候选写入失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     func restoreCandidates(in directory: URL) async {
         let id = meetingID
         let file = directory.appending(path: "research-candidates.json")
         let restored = await Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: file), data.count <= 9_000_000 else { return [Candidate]() }
-            return (try? JSONDecoder().decode([Candidate].self, from: data)) ?? []
+            guard FileManager.default.fileExists(atPath: file.path) else { return [Candidate]() }
+            do {
+                let data = try Data(contentsOf: file, options: .mappedIfSafe)
+                return try JSONDecoder().decode([Candidate].self, from: data)
+            } catch {
+                Self.log.error("候选读取失败：\(error.localizedDescription)")
+                return []
+            }
         }.value
         guard subtitles?.meetingArchive?.directory == directory, meetingID == id, candidates.isEmpty else { return }
         candidates = restored.map { row in
@@ -188,6 +246,9 @@ final class MeetingResearchStore: ObservableObject {
             for (observed, source) in candidate.verifiedMentions {
                 verifiedSpellings[Self.nameCheckKey(candidate, observed: observed)] = source
             }
+        }
+        for row in candidates where row.requiresNameVerification && row.nameCheckSource == nil {
+            queueNameCheck(row)
         }
         queueMissingTopicLabels()
     }
@@ -246,6 +307,8 @@ final class MeetingResearchStore: ObservableObject {
     }
 
     private func reset(for id: UUID) {
+        flushSave()
+        budget = LookupBudget()
         for task in publicTasks.values { task.cancel() }
         for task in localTasks.values { task.cancel() }
         publicQueue.removeAll()
@@ -260,7 +323,7 @@ final class MeetingResearchStore: ObservableObject {
         topicLabelTaskID = nil
         topicLabelQueue.removeAll()
         topicLabelAttempts.removeAll()
-        nameAttempts.removeAll()
+        completedSearches.removeAll()
         verifiedSpellings.removeAll()
         meetingID = id
         candidates.removeAll()
@@ -274,11 +337,11 @@ final class MeetingResearchStore: ObservableObject {
     }
 
     private func observeHints(_ hints: [SubtitleTranslationClient.ResearchHint], request: TranslationRequest) {
-        guard captureGenerations.contains(request.identity.generation),
+        guard subtitles?.meetingID == meetingID,
+              captureGenerations.contains(request.identity.generation) || subtitles?.isArchivedDiscovery(request) == true,
               let rows = subtitles?.state.committedSubtitles,
-              let subtitle = rows.first(where: {
-                  $0.identity == request.identity && $0.originalVersion == request.sourceOriginalVersion
-              }),
+              let subtitle = subtitles?.discoveryRow(request.identity),
+              subtitle.originalVersion == request.sourceOriginalVersion,
               versions[request.identity] != request.sourceOriginalVersion else { return }
         let currentIDs = Set(rows.map(\.identity))
         versions = versions.filter { currentIDs.contains($0.key) }
@@ -333,12 +396,24 @@ final class MeetingResearchStore: ObservableObject {
                            captionEvidence: hint.captionEvidence)
         }
         reconcile(mentions, for: subtitle, revised: revised)
+        let entities = mentions.filter { Self.nameKinds.contains($0.kind) }
+        if entities.count > 1 {
+            for index in candidates.indices where candidates[index].origin == subtitle.identity && !candidates[index].dismissed {
+                let item = candidates[index]
+                guard Self.nameKinds.contains(item.kind), !item.edited, !item.confirmed else { continue }
+                let related = entities.map(\.topic).filter { $0 != item.topic && $0 != item.originalMention }
+                guard !related.isEmpty else { continue }
+                let names = Self.mergedClues(item.relatedMentions ?? [], related)
+                if item.relatedMentions != names { candidates[index].relatedMentions = names }
+            }
+        }
     }
 
     func add(topic: String, kind requestedKind: String = "手动添加", from subtitle: CommittedSubtitle? = nil) -> UUID? {
+        defer { flushSave() }
         let topic = String(topic.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
         guard !topic.isEmpty else { return nil }
-        let kinds = ["手动添加", "公司", "组织", "人物", "事件", "术语"]
+        let kinds = ["手动添加", "事件"] + Self.nameKinds
         let kind = kinds.contains(requestedKind) ? requestedKind : "手动添加"
         let source = subtitle.flatMap { captureGenerations.contains($0.identity.generation) ? $0 : nil }
         let key = Self.key(topic)
@@ -347,6 +422,10 @@ final class MeetingResearchStore: ObservableObject {
         }) {
             if candidates[index].requiresNameVerification, candidates[index].nameCheckSource == nil,
                !candidates[index].edited {
+                candidates[index].suggestedSources = nil
+                candidates[index].suggestedAliases = nil
+                candidates[index].lastNameOutcome = nil
+                candidates[index].suggestedName = nil
                 candidates[index].edited = true
                 candidates[index].nameCheckPending = false
                 if candidates[index].topic != topic { candidates[index].topicZH = nil }
@@ -358,6 +437,10 @@ final class MeetingResearchStore: ObservableObject {
             }
             if candidates[index].kind == "手动添加", kind != "手动添加" {
                 candidates[index].kind = kind
+                candidates[index].suggestedSources = nil
+                candidates[index].suggestedAliases = nil
+                candidates[index].lastNameOutcome = nil
+                candidates[index].suggestedName = nil
                 candidates[index].edited = true
             }
             queueMissingTopicLabels()
@@ -372,6 +455,7 @@ final class MeetingResearchStore: ObservableObject {
     }
 
     func edit(_ id: UUID, topic: String, note: String) {
+        defer { flushSave() }
         let title = String(topic.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
         guard !title.isEmpty, !title.hasSuffix(" · 待补充主体"),
               let index = candidates.firstIndex(where: { $0.id == id }) else { return }
@@ -389,6 +473,10 @@ final class MeetingResearchStore: ObservableObject {
             candidates[index].confirmed = false
             candidates[index].piTaskCreated = nil
             if topicChanged {
+                candidates[index].suggestedSources = nil
+                candidates[index].suggestedAliases = nil
+                candidates[index].lastNameOutcome = nil
+                candidates[index].suggestedName = nil
                 candidates[index].edited = true
                 candidates[index].nameCheckPending = false
                 candidates[index].nameCheckSource = nil
@@ -405,8 +493,9 @@ final class MeetingResearchStore: ObservableObject {
     }
 
     func dismiss(_ id: UUID) {
+        defer { flushSave() }
         cancel(id)
-        update(id) { $0.dismissed = true }
+        update(id) { $0.dismissed = true; $0.nameCheckPending = false }
     }
 
     func cancel(_ id: UUID) {
@@ -438,6 +527,10 @@ final class MeetingResearchStore: ObservableObject {
             + [nameTask, nameEvidenceTask, topicLabelTask].compactMap { $0 }
         tasks.forEach { $0.cancel() }
         for task in tasks { await task.value }
+        flushSave()
+        await withCheckedContinuation { continuation in
+            Self.candidateStorage.async { continuation.resume() }
+        }
     }
 
     private func drainResearchQueues() {
@@ -459,17 +552,21 @@ final class MeetingResearchStore: ObservableObject {
     }
 
     func lookup(_ id: UUID, direction: String? = nil) {
+        defer { flushSave() }
         guard let item = candidates.first(where: { $0.id == id }),
               !item.needsReview, !item.publicPending, !item.localPending else { return }
         if let agent {
+            let nameHints = (item.suggestedAliases ?? []).map { "别名线索（未核实）：\($0)" }
+                + (item.suggestedSources ?? []).map { "待查名称来源（未核实）：\($0)" }
             if agent.startCandidate(id: id, title: item.topic, kind: item.kind, note: item.note,
                                     original: item.original, direction: direction,
                                     verifiedNameSource: item.nameCheckSource?.source, origin: item.origin,
-                                    clues: item.nameClues + [item.actor, item.counterparty, item.stage, item.reason].compactMap { $0 },
+                                    clues: item.nameClues + nameHints + (item.relatedMentions ?? []).map { "同段提及（关系待核对）：\($0)" } + [item.suggestedName.map { "名称建议（未核实）：\($0)" }, item.actor, item.counterparty, item.stage, item.reason].compactMap { $0 },
                                     sourceQuotes: item.captionEvidence?.map(\.quote) ?? []) {
                 update(id) {
                     $0.confirmed = true
                     $0.piTaskCreated = true
+                    $0.nameCheckPending = false
                 }
             }
             return
@@ -490,12 +587,16 @@ final class MeetingResearchStore: ObservableObject {
                                         match: MeetingResearchClient.NameMatch) -> Bool {
         guard let item = candidateForSubjectCorrection(id), item.topic == priorName else { return false }
         update(id) {
+            $0.suggestedSources = nil
+            $0.suggestedAliases = nil
+            $0.suggestedName = nil
             $0.originalMention = $0.originalMention ?? priorName
             $0.topic = match.name
             $0.nameCheckSource = match
             $0.verifiedMentions[priorName] = match
             $0.needsReview = false
         }
+        flushSave()
         return true
     }
 
@@ -711,7 +812,16 @@ final class MeetingResearchStore: ObservableObject {
             if let existing = candidates.first(where: {
                 Self.matches($0, mention, origin: subtitle.identity)
             }) {
-                if !existing.confirmed && !existing.dismissed {
+                if !existing.dismissed && !existing.edited && Self.nameKinds.contains(existing.kind) {
+                    update(existing.id) { $0.recordMention(subtitle.identity) }
+                }
+                if existing.confirmed && !existing.dismissed && Self.nameKinds.contains(existing.kind) {
+                    let additions = mention.nameClues.filter { !existing.nameClues.contains($0) }
+                    if !additions.isEmpty {
+                        update(existing.id) { $0.nameClues = Self.mergedClues($0.nameClues, additions) }
+                        agent?.appendCandidateUpdate("新增身份线索（待核对）：" + additions.joined(separator: "、"), candidateID: existing.id)
+                    }
+                } else if !existing.dismissed && !existing.confirmed {
                     update(existing.id) {
                         $0.origin = subtitle.identity
                         $0.original = subtitle.originalText
@@ -722,7 +832,8 @@ final class MeetingResearchStore: ObservableObject {
                         if mention.reason != nil { $0.reason = mention.reason }
                         if mention.importance != nil { $0.importance = mention.importance }
                         if let evidence = mention.captionEvidence { $0.captionEvidence = evidence }
-                        if !mention.nameClues.isEmpty { $0.nameClues = mention.nameClues }
+                        $0.nameClues = Self.mergedClues($0.nameClues, mention.nameClues)
+                        if let alternate = mention.alternateSpelling { $0.alternateSpelling = alternate }
                     }
                     if let item = candidates.first(where: { $0.id == existing.id }),
                        item.requiresNameVerification, item.nameCheckSource == nil { queueNameCheck(item) }
@@ -731,6 +842,7 @@ final class MeetingResearchStore: ObservableObject {
                 var item = Candidate(topic: mention.topic, kind: mention.kind,
                                      origin: subtitle.identity, original: subtitle.originalText,
                                      subjectOptions: mention.subjectOptions)
+                item.recordMention(subtitle.identity)
                 item.topicZH = mention.topicZH
                 item.actor = mention.actor
                 item.counterparty = mention.counterparty
@@ -742,17 +854,24 @@ final class MeetingResearchStore: ObservableObject {
                 item.nameClues = mention.nameClues
                 item.needsReview = mention.topic.hasSuffix(" · 待补充主体")
                 item.requiresNameVerification = subtitles?.meetingArchive != nil
-                    && ["人物", "公司", "组织"].contains(item.kind)
+                    && Self.nameKinds.contains(item.kind)
                 candidates.append(item)
+                if let start = subtitles?.meetingStartedAt, let timing = subtitle.timing {
+                    let delay = Date().timeIntervalSince(start) - timing.elapsedSeconds
+                    if delay.isFinite && (0...86400).contains(delay) {
+                        subtitles?.meetingArchive?.record("candidateAdded", ["elapsedMs": Int(delay * 1000),
+                            "approximate": timing.isApproximate ? 1 : 0, "afterMeeting": subtitles?.meetingEndedAt == nil ? 0 : 1])
+                    }
+                }
                 if item.requiresNameVerification { queueNameCheck(item) }
             }
         }
-        if candidates.count > 100, let index = candidates.firstIndex(where: {
-            !$0.dismissed && !$0.confirmed && !$0.edited && $0.kind != "手动添加"
-        }) {
-            candidates.remove(at: index)
-        }
         queueMissingTopicLabels(for: subtitle.identity)
+    }
+
+    static func mergedClues(_ old: [String], _ new: [String]) -> [String] {
+        var seen = Set<String>()
+        return Array((old + new).reversed().filter { seen.insert(key($0)).inserted }.prefix(6).reversed())
     }
 
     private static func matches(_ item: Candidate, _ mention: Mention, origin: SubtitleSegmentIdentity) -> Bool {
@@ -760,10 +879,19 @@ final class MeetingResearchStore: ObservableObject {
               !mention.topic.hasSuffix(" · 待补充主体")
                 || (item.origin == origin && item.subjectOptions == mention.subjectOptions) else { return false }
         let observed = key(mention.topic)
-        let namedEntity = ["人物", "公司", "组织"].contains(item.kind)
-        let conflicts = namedEntity && !item.nameClues.isEmpty && !mention.nameClues.isEmpty
-            && Set(item.nameClues.map(key)).isDisjoint(with: mention.nameClues.map(key))
-        if conflicts { return false }
+        if nameKinds.contains(item.kind) {
+            let old = Set(item.nameClues.map(key))
+            let new = Set(mention.nameClues.map(key))
+            if !old.isEmpty && !new.isEmpty && old.isDisjoint(with: new) {
+                // Keep ambiguous people separate. For other names, incompatible explicit identity anchors win.
+                if item.kind == "人物" { return false }
+                for label in ["创始人", "法定代表人", "统一社会信用代码", "股票代码", "官网"] {
+                    let prior = old.filter { $0.hasPrefix(label) && $0.count > label.count }
+                    let current = new.filter { $0.hasPrefix(label) && $0.count > label.count }
+                    if !prior.isEmpty && !current.isEmpty && prior.isDisjoint(with: current) { return false }
+                }
+            }
+        }
         if key(item.topic) == observed {
             if item.kind == "事件" {
                 for (stored, incoming) in [(item.actor, mention.actor), (item.counterparty, mention.counterparty),
@@ -778,17 +906,63 @@ final class MeetingResearchStore: ObservableObject {
             || item.verifiedMentions.keys.contains { key($0) == observed }
     }
 
+    struct LookupBudget {
+        enum Provider { case search, doubao, codex }
+        private var calls: [Date] = []
+        private var failures: [Provider: Int] = [:]
+        private var resume: [Provider: Date] = [:]
+
+        mutating func pauseDoubao(seconds: Double, now: Date = Date()) {
+            resume[.doubao] = now.addingTimeInterval(max(1, seconds))
+        }
+
+        mutating func reserve(_ provider: Provider, now: Date = Date(), keeping slots: Int = 0) -> Bool {
+            calls.removeAll { now.timeIntervalSince($0) >= 60 }
+            guard calls.count + slots < 16, resume[provider, default: .distantPast] <= now else { return false }
+            calls.append(now)
+            return true
+        }
+
+        mutating func record(_ provider: Provider, failed: Bool, now: Date = Date()) {
+            failures[provider] = failed ? failures[provider, default: 0] + 1 : 0
+            if failures[provider] == 3 {
+                resume[provider] = now.addingTimeInterval(60)
+                failures[provider] = 0
+            }
+        }
+    }
+
     private func queueNameCheck(_ item: Candidate) {
-        guard !isSettlingForExit, !item.nameCheckPending else { return }
+        guard !isSettlingForExit, !item.nameCheckPending, !item.edited, !item.dismissed, !item.confirmed,
+              (2...100).contains(item.topic.count), Self.nameKinds.contains(item.kind) else { return }
         let key = Self.nameCheckKey(item)
         if let match = verifiedSpellings[key] {
+            subtitles?.meetingArchive?.record("nameLookupCacheHit", ["count": 1])
             applyVerifiedName(match, to: item)
             return
         }
-        guard nameQueue.count < 12, nameAttempts[key, default: 0] < 2 else { return }
-        update(item.id) { $0.nameCheckPending = true }
+        guard item.lastLookupKey != key else { return }
+        update(item.id) {
+            $0.suggestedAliases = nil
+            $0.suggestedSources = nil
+            $0.suggestedName = nil
+            $0.nameCheckPending = true
+        }
         nameQueue.append(item.id)
         startNameChecks()
+    }
+
+    private func currentLookup(_ checked: Candidate) -> Candidate? {
+        candidates.first {
+            $0.id == checked.id && !$0.dismissed && !$0.edited && !$0.confirmed &&
+                Self.nameCheckKey($0) == Self.nameCheckKey(checked)
+        }
+    }
+
+    nonisolated static func lookupError(_ error: Error) -> String {
+        if case .timeout? = error as? MeetingResearchClient.ResearchError { return "timeout" }
+        if (error as? URLError)?.code == .timedOut { return "timeout" }
+        return "failed"
     }
 
     private func startNameChecks() {
@@ -797,41 +971,210 @@ final class MeetingResearchStore: ObservableObject {
         nameTask = Task(priority: .utility) {
             defer { if meetingID == meeting { nameTask = nil } }
             while meetingID == meeting && !Task.isCancelled && !nameQueue.isEmpty {
-                let id = nameQueue.removeFirst()
-                guard let candidate = candidates.first(where: { $0.id == id && !$0.dismissed && !$0.edited }) else { continue }
-                let key = Self.nameCheckKey(candidate)
-                nameAttempts[key, default: 0] += 1
-                let result: Result<MeetingResearchClient.NameMatch?, Error>
-                do {
-                    result = .success(try await client.verifyName(mention: candidate.topic, kind: candidate.kind,
-                                                                 alternate: candidate.alternateSpelling, clues: candidate.nameClues))
-                } catch {
-                    result = .failure(error)
+                if nameQueue.count < 6 || subtitles?.recognitionUnderPressure == true {
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 }
-                guard !Task.isCancelled, meetingID == meeting else { return }
-                // Retry an inconclusive lookup only when subsequent subtitles add clues.
-                if case .success = result { nameAttempts[key] = 2 }
-                let match = (try? result.get()) ?? nil
-                let lookupStatus: String
-                switch result {
-                case .success(.some): lookupStatus = "matched"
-                case .success(.none): lookupStatus = "noMatch"
-                case .failure(let error as URLError) where error.code == .timedOut: lookupStatus = "timeout"
-                case .failure: lookupStatus = "failed"
-                }
-                subtitles?.meetingArchive?.record("candidateNameLookup", [
-                    "candidateID": id.uuidString, "status": lookupStatus
-                ])
-                if let match {
-                    verifiedSpellings[key] = match
-                    checkNameEvidenceInBackground(match, candidate: candidate)
-                }
-                update(id) { $0.nameCheckPending = false }
-                if let match { applyVerifiedName(match, to: candidate) }
-                if let updated = candidates.first(where: { $0.id == id && !$0.edited && !$0.dismissed }),
-                   updated.nameCheckSource == nil, Self.nameCheckKey(updated) != key { queueNameCheck(updated) }
+                guard meetingID == meeting, !Task.isCancelled else { return }
+                if subtitles?.recognitionUnderPressure == true { continue }
+                let ids = Set(nameQueue)
+                let batch = Array(candidates.filter {
+                    ids.contains($0.id) && !$0.dismissed && !$0.edited && !$0.confirmed
+                }.sorted {
+                    let l = Self.effectiveImportance($0), r = Self.effectiveImportance($1)
+                    return l == r ? $0.observedAt < $1.observedAt : l > r
+                }.prefix(6))
+                let processing = Set(batch.map(\.id))
+                let eligible = Set(candidates.filter { $0.nameCheckPending && !$0.confirmed && !$0.dismissed && !$0.edited }.map(\.id))
+                nameQueue.removeAll { processing.contains($0) || !eligible.contains($0) }
+                if batch.isEmpty { continue }
+                await checkBatch(batch, meeting: meeting)
             }
         }
+    }
+
+    nonisolated static func diagnosticCode(_ value: String) -> String {
+        guard value.count <= 48, value.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "_") }) else { return "other" }
+        return value
+    }
+
+    private func checkBatch(_ batch: [Candidate], meeting: UUID) async {
+        var matches: [UUID: MeetingResearchClient.NameMatch] = [:]
+        var suggestions: [UUID: String] = [:]
+        var aliases: [UUID: [String]] = [:]
+        var sourceHints: [UUID: [String]] = [:]
+        var outcomes: [UUID: String] = [:]
+        var errors: [UUID: String] = [:]
+        // Limit the number of simultaneous MCP processes, independently from the batch size.
+        for start in stride(from: 0, to: batch.count, by: 2) {
+            guard !Task.isCancelled, meetingID == meeting else { return }
+            if subtitles?.recognitionUnderPressure == true { break }
+            await withTaskGroup(of: (UUID, MeetingResearchClient.NameMatch?, String?).self) { group in
+                for item in batch.dropFirst(start).prefix(2) where currentLookup(item) != nil {
+                    guard !completedSearches.contains(Self.nameCheckKey(item)),
+                          item.nameClues.contains(where: { $0.count >= 3 }),
+                          budget.reserve(.search, keeping: 1) else { continue }
+                    group.addTask { [client] in
+                        do {
+                            return (item.id, try await client.searchPublicName(mention: item.topic, kind: item.kind, clues: item.nameClues), nil)
+                        } catch { return (item.id, nil, Self.lookupError(error)) }
+                    }
+                }
+                for await (id, match, error) in group where meetingID == meeting {
+                    budget.record(.search, failed: error != nil)
+                    if error == nil, let checked = batch.first(where: { $0.id == id }) {
+                        completedSearches.insert(Self.nameCheckKey(checked))
+                    }
+                    matches[id] = match
+                    errors[id] = error
+                }
+            }
+        }
+        guard !Task.isCancelled, meetingID == meeting else { return }
+        var unresolved = batch.filter { matches[$0.id] == nil && currentLookup($0) != nil }
+        var attempted = Set<UUID>()
+        var deferred = false
+        for turn in 0..<2 {
+            unresolved = unresolved.filter { currentLookup($0) != nil }
+            guard !unresolved.isEmpty, subtitles?.recognitionUnderPressure != true, budget.reserve(.doubao) else { break }
+            let began = ProcessInfo.processInfo.systemUptime
+            do {
+                let policy = try await client.doubaoPolicy(preset: "batch")
+                guard !Task.isCancelled, meetingID == meeting else { return }
+                guard subtitles?.recognitionUnderPressure != true else { break }
+                unresolved = Array(unresolved.filter { currentLookup($0) != nil }.prefix(policy.batchSize))
+                guard !unresolved.isEmpty else { break }
+                attempted.formUnion(unresolved.map(\.id))
+                let inputs = unresolved.map { item in
+                    MeetingResearchClient.BatchName(id: item.id, mention: item.topic, kind: item.kind,
+                        alternate: item.alternateSpelling ?? "")
+                }
+                // Mark the in-flight lookup before a process interruption can trigger a blind replay.
+                for item in unresolved {
+                    update(item.id) {
+                        $0.lastLookupKey = Self.nameCheckKey(item)
+                        $0.lastNameOutcome = "delivery_unknown"
+                    }
+                }
+                let saved: Bool = await withCheckedContinuation { continuation in
+                    flushSave { continuation.resume(returning: $0) }
+                }
+                guard !Task.isCancelled, meetingID == meeting else { return }
+                guard saved else {
+                    for item in unresolved { outcomes[item.id] = "storage_failed" }
+                    break
+                }
+                let live = Set(unresolved.filter { currentLookup($0) != nil }.map(\.id))
+                let submitted = inputs.filter { live.contains($0.id) }
+                guard !submitted.isEmpty else { break }
+                let response = try await client.suggestNames(submitted, policy: policy, startedAt: began)
+                guard !Task.isCancelled, meetingID == meeting else { return }
+                let diagnostics = response.diagnostics
+                let failed = !response.failure.isEmpty
+                budget.record(.doubao, failed: failed)
+                if ["rate_limited", "auth_expired", "captcha_required"].contains(response.failure) {
+                    budget.pauseDoubao(seconds: response.retry_after ?? policy.settings?.cooldown_seconds ?? 60)
+                }
+                subtitles?.meetingArchive?.record("nameBatch", [
+                    "items": String(submitted.count), "queueMs": String(diagnostics.queue_ms),
+                    "chatMs": String(diagnostics.chat_ms), "delivery": diagnostics.delivery_state,
+                    "failure": Self.diagnosticCode(response.failure),
+                    "cleanup": Self.diagnosticCode(response.conversation_cleanup), "turn": String(turn + 1)
+                ])
+                var missing = Set<UUID>()
+                for reply in response.results {
+                    guard let item = unresolved.first(where: { $0.id == reply.id }) else { continue }
+                    if reply.status != "success" {
+                        let reason = failed ? response.failure : reply.failure
+                        outcomes[item.id] = Self.diagnosticCode(reason)
+                        if !failed && reply.shouldFollowUp(importance: item.importance, batchSize: submitted.count, turn: turn) {
+                            missing.insert(item.id)
+                        }
+                        continue
+                    }
+                    let spoken = Self.key(item.topic)
+                    let name = Self.key(reply.name)
+                    let anchored = item.nameClues.contains { $0.count >= 2 && reply.answer.contains($0) }
+                    if name == spoken || anchored || name == Self.key(item.alternateSpelling ?? "") ||
+                        Self.exactNameCorrectionRange(before: item.topic, after: reply.name, in: item.topic) != nil {
+                        suggestions[item.id] = reply.name
+                        outcomes[item.id] = "accepted"
+                        sourceHints[item.id] = Array(reply.sources.filter {
+                            $0.count <= 400 && reply.answer.contains($0) &&
+                                MeetingAgentStore.publicSources(in: $0) == [$0]
+                        }.prefix(3))
+                        aliases[item.id] = Array(reply.aliases.filter {
+                            (2...100).contains($0.count) && $0 != reply.name && reply.answer.contains($0)
+                        }.prefix(5))
+                    } else {
+                        outcomes[item.id] = "identity_rejected"
+                    }
+                }
+                unresolved = unresolved.filter {
+                    missing.contains($0.id) && currentLookup($0) != nil
+                }
+            } catch {
+                guard !Task.isCancelled, meetingID == meeting else { return }
+                budget.record(.doubao, failed: true)
+                for item in unresolved {
+                    attempted.insert(item.id)
+                    outcomes[item.id] = Self.lookupError(error) == "timeout" ? "timeout_unknown" : "invalid_or_unknown"
+                }
+                break
+            }
+        }
+        for item in batch {
+            guard !Task.isCancelled, meetingID == meeting else { return }
+            if attempted.contains(item.id), subtitles?.recognitionUnderPressure != true, matches[item.id] == nil, suggestions[item.id] == nil, currentLookup(item) != nil, item.importance == 3,
+               !item.nameClues.isEmpty, budget.reserve(.codex) {
+                do {
+                    matches[item.id] = try await client.detailedName(mention: item.topic, kind: item.kind,
+                        alternate: item.alternateSpelling, clues: item.nameClues, fallback: false)
+                    guard meetingID == meeting, !Task.isCancelled else { return }
+                    budget.record(.codex, failed: false)
+                } catch {
+                    guard meetingID == meeting, !Task.isCancelled else { return }
+                    budget.record(.codex, failed: true)
+                    errors[item.id] = Self.lookupError(error)
+                }
+            }
+            let key = Self.nameCheckKey(item)
+            let match = matches[item.id]
+            let suggestion = suggestions[item.id]
+            if let live = candidates.first(where: { $0.id == item.id && !$0.edited && !$0.dismissed && $0.confirmed }),
+               Self.nameCheckKey(live) == key, let name = match?.name ?? suggestion {
+                agent?.appendCandidateUpdate("补充名称线索（待核对）：\(name) \(match?.url ?? "")", candidateID: live.id)
+            }
+            update(item.id) { $0.nameCheckPending = false }
+            guard currentLookup(item) != nil else {
+                if let live = candidates.first(where: { $0.id == item.id }) { queueNameCheck(live) }
+                continue
+            }
+            if match == nil && !attempted.contains(item.id) {
+                deferred = true
+                nameQueue.append(item.id)
+                update(item.id) { $0.nameCheckPending = true }
+                continue
+            }
+            let status = match != nil ? "matched" : suggestion != nil ? "suggested" : outcomes[item.id] ?? errors[item.id] ?? "noMatch"
+            update(item.id) {
+                $0.lastNameOutcome = status
+                $0.suggestedAliases = aliases[item.id]
+                $0.suggestedSources = sourceHints[item.id]
+            }
+            subtitles?.meetingArchive?.record("candidateNameLookup", ["candidateID": item.id.uuidString, "status": status,
+                "doubao": outcomes[item.id] ?? "not_called", "otherError": errors[item.id] ?? ""])
+            if let match {
+                verifiedSpellings[key] = match
+                applyVerifiedName(match, to: item)
+                checkNameEvidenceInBackground(match, candidate: item)
+            } else {
+                update(item.id) {
+                    $0.lastLookupKey = key
+                    $0.suggestedName = suggestion
+                }
+            }
+        }
+        if deferred { try? await Task.sleep(for: .seconds(5)) }
     }
 
     private func applyVerifiedName(_ match: MeetingResearchClient.NameMatch, to checked: Candidate) {
@@ -839,6 +1182,9 @@ final class MeetingResearchStore: ObservableObject {
               !current.edited, !current.dismissed, !current.confirmed,
               Self.nameCheckKey(current) == Self.nameCheckKey(checked) else { return }
         update(current.id) {
+            $0.suggestedSources = nil
+            $0.suggestedAliases = nil
+            $0.suggestedName = nil
             $0.originalMention = checked.topic
             $0.topic = match.name
             $0.nameCheckSource = match
@@ -851,7 +1197,8 @@ final class MeetingResearchStore: ObservableObject {
     private func checkNameEvidenceInBackground(_ match: MeetingResearchClient.NameMatch, candidate: Candidate) {
         let mode = ProcessInfo.processInfo.environment
         let appliesCorrections = mode["MEETING_JEV_NAME_AUTOCORRECT"] == "1"
-        guard appliesCorrections || mode["MEETING_JEV_NAME_SHADOW"] == "1",
+        guard ["公司", "组织", "人物"].contains(candidate.kind),
+              appliesCorrections || mode["MEETING_JEV_NAME_SHADOW"] == "1",
               nameEvidenceTask == nil, !candidate.nameClues.isEmpty,
               let archive = subtitles?.meetingArchive else { return }
         let row = subtitles?.state.committedSubtitles.first { $0.identity == candidate.origin }
@@ -899,7 +1246,7 @@ final class MeetingResearchStore: ObservableObject {
     }
 
     private static func nameCheckKey(_ item: Candidate, observed: String? = nil) -> String {
-        ([item.kind, key(observed ?? item.topic)] + item.nameClues.map(key).sorted()).joined(separator: "|")
+        ([item.kind, key(observed ?? item.topic), key(item.alternateSpelling ?? "")] + item.nameClues.map(key).sorted()).joined(separator: "|")
     }
 
     private static func key(_ value: String) -> String {

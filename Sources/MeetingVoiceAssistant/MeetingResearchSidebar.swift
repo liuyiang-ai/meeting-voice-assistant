@@ -77,7 +77,7 @@ struct MeetingResearchSidebar: View {
                         .onSubmit(add)
                     Menu {
                         Button("未分类") { newTopicKind = "手动添加" }
-                        ForEach(["公司", "组织", "人物", "事件", "术语"], id: \.self) { kind in
+                        ForEach(MeetingResearchStore.nameKinds + ["事件"], id: \.self) { kind in
                             Button(kind) { newTopicKind = kind }
                         }
                     } label: {
@@ -280,9 +280,11 @@ struct MeetingResearchSidebar: View {
                         .font(MeetingTypography.caption)
                 }
             }
+        } else if let suggestion = item.suggestedName {
+            Text("名称建议 · \(suggestion)（待核实）").font(MeetingTypography.caption).foregroundStyle(.secondary)
         } else if item.nameCheckPending {
             progress("正在核对名称…")
-        } else if ["人物", "公司", "组织"].contains(item.kind) {
+        } else if MeetingResearchStore.nameKinds.contains(item.kind) {
             Text("名称待确认").font(MeetingTypography.caption).foregroundStyle(.secondary)
         }
         if item.publicPending || item.localPending {

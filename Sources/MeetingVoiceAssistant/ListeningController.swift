@@ -470,6 +470,7 @@ final class ListeningController: ObservableObject {
     final class CaptionFeed: Sendable {
         typealias Stream = AsyncThrowingStream<SystemAudioFrame, Error>
         private struct State: Sendable {
+            var latestEnd: UInt64 = 0
             var continuation: Stream.Continuation?
             var ended = false
             var error: (any Error)?
@@ -492,9 +493,15 @@ final class ListeningController: ObservableObject {
         @discardableResult
         func append(_ frame: SystemAudioFrame) -> SystemAudioFrame? {
             state.withLock {
+                $0.latestEnd = frame.sampleOffset + UInt64(frame.samples.count)
                 if case let .dropped(discarded) = $0.continuation?.yield(frame) { return discarded }
                 return nil
             }
+        }
+
+        func backlog(after frame: SystemAudioFrame) -> TimeInterval {
+            let end = frame.sampleOffset + UInt64(frame.samples.count)
+            return state.withLock { Double(max(end, $0.latestEnd) - end) / 16_000 }
         }
 
         func finish(_ error: (any Error)? = nil) {
@@ -882,6 +889,10 @@ final class ListeningController: ObservableObject {
         var lastTelemetry = -Double.infinity
         var lastOffset: Int?
         var useFallback = false
+        var triedRecovery = false
+        let pressureFeed = activeCaptionFeed
+        var lastPressureReport = -Double.infinity
+        defer { if activeCaptionFeed === pressureFeed { subtitleStore.recognitionUnderPressure = false } }
         var pendingFinals: [Task<Void, any Error>] = []
         var activeFinals = 0
         var lastFinalBackpressure = -Double.infinity
@@ -910,13 +921,23 @@ final class ListeningController: ObservableObject {
                             && seen.insert($0.lowercased()).inserted
                     }.prefix(12)
                     result = try await backend.transcribe(window.samples, terms: Array(terms))
+                    if triedRecovery && qwenDraftsDisabledGeneration == request.generation && isCurrent(request) {
+                        qwenDraftsDisabledGeneration = nil
+                        archive?.record("qwenRecovered", ["start": window.range.lowerBound])
+                    }
                 } catch {
                     try Task.checkCancellation()
-                    useFallback = true
+                    let retryNextWindow = (error as? URLError)?.code == .timedOut && !triedRecovery
+                    useFallback = !retryNextWindow
+                    triedRecovery = true
                     qwenDraftsDisabledGeneration = request.generation
-                    backend.close()
-                    activeRecognition = "Nemotron 3.5 · 回退"
-                    failureMessage = "Qwen MLX 推理中断，已切至 Nemotron 3.5，录音继续。"
+                    if useFallback {
+                        backend.close()
+                        activeRecognition = "Nemotron 3.5 · 回退"
+                        failureMessage = "Qwen MLX 推理中断，已切至 Nemotron 3.5，录音继续。"
+                    } else {
+                        archive?.record("qwenRetryNextWindow", ["start": window.range.lowerBound])
+                    }
                     archive?.record("qwenInferenceFallback", ["reason": error.localizedDescription])
                     result = try? await QwenCaptionRecognizer.fallback(window.samples, using: fallbackSession)
                 }
@@ -971,6 +992,14 @@ final class ListeningController: ObservableObject {
                 if peak >= 0.01 { telemetry.lastSignalAt = now }
                 lastTelemetry = now
             }
+            let lag = pressureFeed?.backlog(after: frame) ?? 0
+            let pressure = lag >= (subtitleStore.recognitionUnderPressure ? 1 : 3) || activeFinals >= 3
+            if pressure != subtitleStore.recognitionUnderPressure || now - lastPressureReport >= 30 {
+                archive?.record("recognitionPressure", ["backlogMs": Int(lag * 1000), "finals": activeFinals,
+                                                        "throttled": pressure ? 1 : 0])
+                lastPressureReport = now
+                subtitleStore.recognitionUnderPressure = pressure
+            }
             let offset = Int(frame.sampleOffset)
             let previousWindowStart = segmenter.currentWindowStart
             let ready = segmenter.append(frame)
@@ -980,6 +1009,9 @@ final class ListeningController: ObservableObject {
                 await finishQwenDraftWindow(start: previousWindowStart, for: request, prefix: prefix)
             }
             if let lastOffset, lastOffset != offset {
+                if offset > lastOffset {
+                    archive?.record("qwenWindowUntranscribed", ["start": lastOffset, "end": offset])
+                }
                 for window in ready where window.range.upperBound <= offset { try await enqueueFinal(window) }
                 try await flushFinals()
                 if correction.isEnabled {
@@ -991,7 +1023,7 @@ final class ListeningController: ObservableObject {
             for window in ready where lastOffset == nil || lastOffset == offset || window.range.upperBound > offset {
                 try await enqueueFinal(window)
             }
-            if activeFinals == 0,
+            if activeFinals == 0, !pressure,
                qwenDraftTask == nil,
                qwenDraftRequestID == nil,
                qwenDraftsDisabledGeneration != request.generation,
