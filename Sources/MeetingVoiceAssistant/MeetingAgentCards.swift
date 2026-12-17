@@ -213,7 +213,7 @@ private struct MeetingResearchReportCard: View, Equatable {
                     Text("Pi · 研究结果")
                         .font(MeetingTypography.controlEmphasis)
                         .foregroundStyle(.secondary)
-                    Text(preview?.title ?? fallbackTitle)
+                    Text(ResearchMarkdownView.inline(preview?.title ?? fallbackTitle))
                         .font(MeetingTypography.paneTitle)
                         .textSelection(.enabled)
                 }
@@ -250,25 +250,16 @@ private struct MeetingResearchReportCard: View, Equatable {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
                 }
-                if !preview.sources.isEmpty {
-                    DisclosureGroup("来源 · \(preview.sources.count) 项") {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ForEach(preview.sources, id: \.self) { link in
-                                Link(link.host() ?? "来源", destination: link)
-                                    .help(link.absoluteString)
-                            }
-                        }
-                        .padding(.top, 5)
-                    }
-                    .font(MeetingTypography.control)
-                }
             }
             DisclosureGroup("完整报告", isExpanded: $showsReport) {
                 if showsReport {
-                    ResearchMarkdownView(markdown: markdown).equatable().padding(.top, 8)
+                    ResearchMarkdownView(markdown: ReportLinks.removingSourceSections(markdown)).equatable().padding(.top, 8)
                 }
             }
             .font(MeetingTypography.controlEmphasis)
+            if let preview, !preview.sources.isEmpty {
+                ReportSourcesView(sources: preview.sources)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -279,7 +270,7 @@ private struct MeetingResearchReportCard: View, Equatable {
                 .allowsHitTesting(false)
         }
         .environment(\.openURL, OpenURLAction { url in
-            ResearchReportPreview.isPublicLink(url) ? .systemAction : .discarded
+            ReportLinks.isPublicLink(url) ? .systemAction : .discarded
         })
         .task(id: markdown) {
             let source = markdown
@@ -290,13 +281,13 @@ private struct MeetingResearchReportCard: View, Equatable {
             }.value
             guard !Task.isCancelled else { return }
             preview = result
-            if result.summary.isEmpty && result.highlights.isEmpty { showsReport = true }
         }
     }
 
     private func reportText(_ text: String) -> some View {
-        let rendered = (try? AttributedString(markdown: text,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        let readable = ReportLinks.readableMarkdown(text)
+        let rendered = (try? AttributedString(markdown: readable,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(readable)
         return Text(rendered).font(MeetingTypography.body).textSelection(.enabled)
     }
 }
@@ -310,14 +301,14 @@ private struct ResearchReportPreview: Sendable {
     let title: String
     let summary: [String]
     let highlights: [Highlight]
-    let sources: [URL]
+    let sources: [ReportLinks.Source]
 
     init(markdown: String, fallbackTitle: String) {
         var headings: [String] = []
         var sections: [String: [String]] = [:]
         var opening: [String] = []
         var section: String?
-        for block in ResearchMarkdownBlock.parse(markdown) {
+        for block in ResearchMarkdownBlock.parse(ReportLinks.removingSourceSections(markdown)) {
             switch block {
             case let .text(.heading, heading):
                 headings.append(heading)
@@ -349,17 +340,7 @@ private struct ResearchReportPreview: Sendable {
             guard !excerpt.isEmpty, !paragraphs.starts(with: excerpt) else { return nil }
             return Highlight(label: label, text: excerpt.joined(separator: "\n"))
         }
-        var seen = Set<URL>()
-        sources = Array(markdown.matches(of: /https?:\/\/[^\s)\]<>"|」』\x60]+/).compactMap { match -> URL? in
-            let value = String(match.0).trimmingCharacters(in: CharacterSet(charactersIn: "。，；,.;"))
-            guard let url = URL(string: value), Self.isPublicLink(url), seen.insert(url).inserted else { return nil }
-            return url
-        }.prefix(8))
-    }
-
-    static func isPublicLink(_ url: URL) -> Bool {
-        ["https", "http"].contains(url.scheme?.lowercased() ?? "") &&
-            url.host() != nil && url.user == nil && url.password == nil
+        sources = ReportLinks.sources(in: markdown)
     }
 
     private static func sectionLabel(_ heading: String) -> String? {

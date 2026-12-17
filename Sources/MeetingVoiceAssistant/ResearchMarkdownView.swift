@@ -34,7 +34,7 @@ struct ResearchMarkdownView: View, Equatable {
                         }
                         .defaultScrollAnchor(.leading)
                     } label: {
-                        Text(header.joined(separator: " · "))
+                        Text(Self.inline(header.joined(separator: " · ")))
                             .font(MeetingTypography.bodyEmphasis)
                             .lineLimit(1)
                     }
@@ -81,9 +81,10 @@ struct ResearchMarkdownView: View, Equatable {
         }
     }
 
-    private static func inline(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text,
-                               options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    static func inline(_ text: String) -> AttributedString {
+        let readable = ReportLinks.readableMarkdown(text)
+        return (try? AttributedString(markdown: readable,
+                               options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(readable)
     }
 }
 

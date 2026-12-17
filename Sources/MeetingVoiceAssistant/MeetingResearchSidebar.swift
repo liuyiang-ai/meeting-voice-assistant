@@ -352,13 +352,14 @@ struct MeetingResearchSidebar: View {
     private func report(_ result: MeetingResearchReport, heading: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(heading).font(MeetingTypography.controlEmphasis)
-            selectableResult(result.summary, size: 15)
-            ForEach(Array(result.sources.prefix(8).enumerated()), id: \.offset) { _, source in
-                if let url = URL(string: source.url), ["https", "http"].contains(url.scheme ?? ""),
-                   url.host() != nil {
-                    Link(source.title.isEmpty ? source.url : source.title, destination: url)
-                        .font(MeetingTypography.caption)
-                }
+            ResearchMarkdownView(markdown: ReportLinks.removingSourceSections(result.summary))
+            let structured = result.sources.compactMap { source -> ReportLinks.Source? in
+                guard let url = URL(string: source.url), ReportLinks.isPublicLink(url) else { return nil }
+                return .init(url: url, title: source.title.isEmpty || source.title == source.url ? (url.host ?? "来源") : source.title)
+            }
+            let sources = ReportLinks.unique(structured + ReportLinks.sources(in: result.summary))
+            if !sources.isEmpty {
+                ReportSourcesView(sources: sources)
             }
         }
     }
@@ -384,6 +385,25 @@ struct MeetingResearchSidebar: View {
         var url = URLComponents(string: "https://www.qcc.com/web/search")
         url?.queryItems = [URLQueryItem(name: "key", value: topic.components(separatedBy: " · ").first ?? topic)]
         return url?.url
+    }
+}
+
+struct ReportSourcesView: View {
+    let sources: [ReportLinks.Source]
+
+    var body: some View {
+        DisclosureGroup("来源 · \(sources.count) 项") {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(sources) { source in
+                    Link(source.title, destination: source.url)
+                }
+            }
+            .padding(.top, 5)
+        }
+        .font(MeetingTypography.control)
+        .environment(\.openURL, OpenURLAction { url in
+            ReportLinks.isPublicLink(url) ? .systemAction : .discarded
+        })
     }
 }
 

@@ -501,16 +501,11 @@ struct MeetingConsoleView: View {
                         if captionDisplayMode == .translation,
                            subtitleStore.state.translationMode.targetLanguage == nil {
                             translationDisabledState
-                        } else if paragraphs.isEmpty,
-                           visibleTemporarySubtitle == nil {
+                        } else if paragraphs.isEmpty {
                             emptyState
                         } else {
                             ForEach(paragraphs, id: \.[0].identity) { paragraph in
                                 committedCaption(paragraph)
-                            }
-
-                            if let draft = visibleTemporarySubtitle {
-                                draftCaption(identity: draft.identity, text: draft.text)
                             }
                         }
 
@@ -526,10 +521,6 @@ struct MeetingConsoleView: View {
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .defaultScrollAnchor(followsLive && !isUserInteracting ? .bottom : nil, for: .sizeChanges)
                 .onChange(of: subtitleStore.state.committedSubtitles.last?.identity) { _, _ in
-                    guard followsLive, !isUserInteracting else { return }
-                    proxy.scrollTo(liveAnchor, anchor: .bottom)
-                }
-                .onChange(of: visibleTemporarySubtitle) { _, _ in
                     guard followsLive, !isUserInteracting else { return }
                     proxy.scrollTo(liveAnchor, anchor: .bottom)
                 }
@@ -572,6 +563,9 @@ struct MeetingConsoleView: View {
                         .padding(18)
                     }
                 }
+            }
+            if listeningController.isListening || listeningController.isStarting || visibleTemporarySubtitle != nil {
+                liveCaptionDock
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -743,13 +737,47 @@ struct MeetingConsoleView: View {
         }
     }
 
+    private var liveCaptionDock: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label("识别中 · 内容可能变化", systemImage: "waveform")
+                .font(MeetingTypography.controlEmphasis)
+                .foregroundStyle(Color.green)
+            ScrollViewReader { dock in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let draft = visibleTemporarySubtitle,
+                           !(captionDisplayMode == .translation && subtitleStore.state.translationMode.targetLanguage == nil) {
+                            draftCaption(identity: draft.identity, text: draft.text)
+                        }
+                        Color.clear.frame(height: 1).id("draft-bottom")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .defaultScrollAnchor(.bottom)
+                .defaultScrollAnchor(.top, for: .alignment)
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, _ in
+                    dock.scrollTo("draft-bottom", anchor: .bottom)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 720, alignment: .topLeading)
+        .frame(height: 150, alignment: .topLeading)
+        .background(Color.green.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.green.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 17)
+        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
+    }
+
     private func draftCaption(identity: SubtitleSegmentIdentity, text: String) -> some View {
         let rows = CaptionReadingRows.make(text: text, segment: identity)
         let ranges = CaptionReadingRows.draftRanges(in: text, rows: rows)
         return VStack(alignment: .leading, spacing: 7) {
-            Label("识别中 · 内容可能变化", systemImage: "waveform")
-                .font(MeetingTypography.controlEmphasis)
-                .foregroundStyle(Color.green)
             ForEach(rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
                     if captionDisplayMode != .translation {
@@ -768,13 +796,7 @@ struct MeetingConsoleView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.green.opacity(0.075), in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.green.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-        }
+
     }
 
     @ViewBuilder
