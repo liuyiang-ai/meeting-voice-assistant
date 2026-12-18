@@ -119,10 +119,10 @@ struct MeetingResearchClient: Sendable {
         if !clues.isEmpty, let match = try? await searchPublicName(mention: mention, kind: kind, clues: clues) {
             return match
         }
-        return try await detailedName(mention: mention, kind: kind, alternate: alternate, clues: clues, fallback: true)
+        return try await detailedName(mention: mention, kind: kind, alternate: alternate, clues: clues)
     }
 
-    func detailedName(mention: String, kind: String, alternate: String?, clues: [String], fallback: Bool) async throws -> NameMatch? {
+    func detailedName(mention: String, kind: String, alternate: String?, clues: [String]) async throws -> NameMatch? {
         try Task.checkCancellation()
         let inquiry = try JSONEncoder().encode([
             "mention": [mention], "kind": [kind], "alternate": alternate.map { [$0] } ?? []
@@ -142,22 +142,13 @@ struct MeetingResearchClient: Sendable {
         {"type":"object","additionalProperties":false,"required":["name","citationTitle","url","excerpt"],
          "properties":{"name":{"type":"string"},"citationTitle":{"type":"string"},"url":{"type":"string"},"excerpt":{"type":"string"}}}
         """
-        do {
-            let result = try await runCodex(prompt: prompt, effort: "low", web: true, outputSchema: schema, timeout: 22)
-            let match = try JSONDecoder().decode(NameMatch.self, from: result)
-            if Self.usableNameMatch(match), let excerpt = match.excerpt, !excerpt.isEmpty,
-               !clues.isEmpty, clues.contains(where: { $0.count >= 2 && excerpt.localizedCaseInsensitiveContains($0) }) {
-                return match
-            }
-        } catch {
-            try Task.checkCancellation()
-            if fallback, let match = try? await doubaoName(mention: mention, kind: kind, alternate: alternate, clues: clues) {
-                return match
-            }
-            throw error
+        let result = try await runCodex(prompt: prompt, effort: "low", web: true, outputSchema: schema, timeout: 22)
+        let match = try JSONDecoder().decode(NameMatch.self, from: result)
+        if Self.usableNameMatch(match), let excerpt = match.excerpt, !excerpt.isEmpty,
+           !clues.isEmpty, clues.contains(where: { $0.count >= 2 && excerpt.localizedCaseInsensitiveContains($0) }) {
+            return match
         }
-        guard fallback else { return nil }
-        return try await doubaoName(mention: mention, kind: kind, alternate: alternate, clues: clues)
+        return nil
     }
 
     struct BatchName: Codable, Sendable {
@@ -262,61 +253,18 @@ struct MeetingResearchClient: Sendable {
         return try await runNameHelper("--search-name", input: input, timeout: 10)
     }
 
-    private func doubaoName(mention: String, kind: String, alternate: String?, clues: [String]) async throws -> NameMatch? {
-        let input = try JSONEncoder().encode(["mention": mention, "kind": kind, "alternate": alternate ?? ""])
-        guard let match = try await runNameHelper("--doubao-name", input: input, preset: "single") else { return nil }
-        let normalize: (String) -> String = { value in
-            String(value.lowercased().filter { $0.isLetter || $0.isNumber })
-        }
-        let name = normalize(match.name)
-        let observed = normalize(mention)
-        let proposed = normalize(alternate ?? "")
-        let evidence = normalize(match.citationTitle + " " + (match.excerpt ?? ""))
-        let contextMatches = clues.map(normalize).contains { $0.count >= 3 && evidence.contains($0) }
-        guard (observed.count >= 2 && name.contains(observed))
-            || (proposed.count >= 2 && name.contains(proposed) && contextMatches) else { return nil }
-        if kind == "人物", name != observed, !contextMatches { return nil }
-        return match
-    }
-
-    private func runNameHelper(_ mode: String, input: Data, timeout: TimeInterval = 30,
-                               preset: String? = nil) async throws -> NameMatch? {
+    private func runNameHelper(_ mode: String, input: Data, timeout: TimeInterval) async throws -> NameMatch? {
         try Task.checkCancellation()
         guard let helper = Bundle.main.url(forResource: "meeting-pi-agent", withExtension: "mjs") else { return nil }
         let match = try await Self.inBackground { directory in
             let node = try Self.executable("node")
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            let requestInput: String
-            let effectiveTimeout: TimeInterval
-            if let preset {
-                requestInput = try Self.budgetedInput(input, helper: helper, preset: preset,
-                                                      directory: directory, startedAt: startedAt)
-                effectiveTimeout = try Self.inputBudget(requestInput)
-            } else {
-                requestInput = String(decoding: input, as: UTF8.self)
-                effectiveTimeout = timeout
-            }
             let output = try Self.run(node, [helper.path, mode],
-                                      input: requestInput, in: directory, timeout: effectiveTimeout)
+                                      input: String(decoding: input, as: UTF8.self), in: directory, timeout: timeout)
             return try JSONDecoder().decode(NameMatch?.self, from: output)
         }
         try Task.checkCancellation()
         guard let match, Self.usableNameMatch(match) else { return nil }
         return match
-    }
-
-    private static func budgetedInput(_ input: Data, helper: URL, preset: String,
-                                      directory: URL, startedAt: TimeInterval) throws -> String {
-        let node = try executable("node")
-        let policyInput = try JSONEncoder().encode(["preset": preset])
-        let policyData = try run(node, [helper.path, "--doubao-policy"],
-                                 input: String(decoding: policyInput, as: UTF8.self),
-                                 in: directory, timeout: 15)
-        let policy = try JSONDecoder().decode(DoubaoPolicy.self, from: policyData)
-        guard policy.version == 1, policy.preset == preset,
-              policy.execution_seconds > 0, policy.client_seconds > 0,
-              policy.outer_seconds > 0 else { throw ResearchError.invalidResult }
-        return try applyBudget(input, policy: policy, startedAt: startedAt)
     }
 
     private static func applyBudget(_ input: Data, policy: DoubaoPolicy, startedAt: TimeInterval) throws -> String {

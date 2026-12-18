@@ -72,11 +72,8 @@ struct MeetingPiTransport: Sendable {
         let doubaoPolicy = request.tools.contains("doubao")
             ? try? await MeetingResearchClient().doubaoPolicy(preset: "pi") : nil
         request.doubaoPolicy = doubaoPolicy
-        // Public search, Codex, optional single-name fallback, evidence and IPC.
-        let single = request.tools.contains("correct_research_subject")
-            ? try? await MeetingResearchClient().doubaoPolicy(preset: "single") : nil
-        let correctionSeconds = 10 + 22 + Int(single?.outer_seconds ?? 15) + 9 + 5
-        request.correctionTimeoutSeconds = correctionSeconds
+        // Subject correction uses search and Codex only.
+        request.correctionTimeoutSeconds = 10 + 22 + 9 + 5
         if !Set(request.tools).isDisjoint(with: ["searxng", "doubao", "codex", "research_mcp"]) {
             request.runSeconds = max(600, Int(ceil((doubaoPolicy?.outer_seconds ?? 0) * 1.25)))
         }

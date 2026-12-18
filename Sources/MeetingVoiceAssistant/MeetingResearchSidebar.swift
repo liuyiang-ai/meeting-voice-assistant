@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MeetingResearchSidebar: View {
     @ObservedObject var store: MeetingResearchStore
+    @ObservedObject private var quota = DoubaoBudget.shared
     @Binding var selectedID: UUID?
     let revealRequest: UUID?
     let jumpToSubtitle: (MeetingResearchStore.Candidate) -> Void
@@ -47,9 +48,33 @@ struct MeetingResearchSidebar: View {
         }
     }
 
+    private var usage: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let calls = quota.state.calls.filter { $0.meeting == store.meetingID }
+            let batches = calls.filter { $0.research == nil }
+            let remaining = max(0, 20 - quota.today(context.date).count)
+            DisclosureGroup("豆包 · 本场 \(calls.count) 次 · 今日剩余 \(remaining) 次") {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("后台校名 \(batches.count)/8 批 · 提交 \(batches.reduce(0) { $0 + $1.items }) 项 · 采纳 \(batches.reduce(0) { $0 + $1.accepted }) 项建议")
+                    Text("本次过滤称呼 \(store.filteredAddresses) 次 · 缓存命中 \(store.lookupCacheHits) 次")
+                    Text("本场限流 \(calls.filter { $0.outcome == "rate_limited" }.count) 次")
+                    if quota.unavailable { Text("预算记录不可用，已暂停豆包。") }
+                    if quota.state.stopped.contains(store.meetingID) { Text("本场后台校名已停止使用豆包。") }
+                    if quota.state.until > context.date {
+                        Text("冷却至 \(quota.state.until.formatted(date: .abbreviated, time: .standard))")
+                    }
+                    if quota.state.needsLogin {
+                        Button("已完成登录或验证，恢复豆包") { quota.resumeAfterLogin() }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.font(MeetingTypography.caption).foregroundStyle(.secondary)
+    }
+
     private var candidateList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
+                usage
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12))

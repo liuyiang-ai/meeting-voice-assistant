@@ -160,7 +160,8 @@ async function callWithBudget(preset, toolCall, suppliedPolicy, detailedBatch = 
     }
     const failureCode = typeof result?.failure === 'string' ? result.failure : result?.failure?.code;
     if (!detailedBatch && ((typeof failureCode === 'string' && failureCode.length > 0) ||
-        (typeof result?.error_code === 'string' && result.error_code.length > 0))) throw new Error('豆包调用失败');
+        (typeof result?.error_code === 'string' && result.error_code.length > 0))) throw Object.assign(new Error('豆包调用失败'), {
+            reason: failureCode || 'unknown_error', retry: result?.retry_after });
     const diagnostics = result?.diagnostics;
     if (!diagnostics || diagnostics.version !== 1 || diagnostics.preset !== preset ||
         !['execution_seconds', 'client_seconds', 'outer_seconds', 'queue_ms', 'chat_ms']
@@ -553,9 +554,20 @@ async function run(input) {
                         const spec = direct[name];
                         if (name === 'doubao') {
                             if (!input.doubaoPolicy) throw new Error('豆包策略不可用');
-                            value = await callWithBudget('pi', (budget, budgetSignal) =>
-                                mcp(spec.server, invoke => invoke(spec.name, spec.args(parameters.query, budget())),
-                                    AbortSignal.any([signal, budgetSignal])), input.doubaoPolicy);
+                            const ticket = await hostTool(call, 'doubao_reserve', {}, signal);
+                            let failure = '', retry = 0;
+                            try {
+                                value = await callWithBudget('pi', (budget, budgetSignal) =>
+                                    mcp(spec.server, invoke => invoke(spec.name, spec.args(parameters.query, budget())),
+                                        AbortSignal.any([signal, budgetSignal])), input.doubaoPolicy);
+                            } catch (error) {
+                                failure = error.reason || 'transport_error';
+                                retry = error.retry || 0;
+                                throw error;
+                            } finally {
+                                await hostTool(call, 'doubao_finish', { ticket, failure, retry: String(retry) },
+                                    AbortSignal.timeout(3000)).catch(() => {});
+                            }
                         } else {
                             value = await mcp(spec.server, invoke => invoke(spec.name, spec.args(parameters.query)), signal);
                         }
@@ -606,6 +618,12 @@ async function run(input) {
                     status = signal.reason?.name === 'TimeoutError' || error?.code === 'timeout'
                         ? 'timeout' : signal.aborted ? 'cancelled' : 'unavailable';
                     if (status !== 'cancelled') failures.set(name, (failures.get(name) ?? 0) + 1);
+                    if (name === 'doubao') {
+                        const reason = error instanceof HostToolError ? error.message :
+                            error.reason === 'rate_limited' ? '豆包限流，暂停调用。' : '豆包暂不可用。';
+                        send({ kind: 'evidence', id: call, name, text: reason });
+                        return skip(reason + '请使用其他已授权渠道或整理报告，不再调用豆包。');
+                    }
                     if (researchFailure && status !== 'cancelled') {
                         const detail = status === 'timeout' ? `${researchFailure}（超时）` : researchFailure;
                         send({ kind: 'evidence', id: call, name, text: detail });

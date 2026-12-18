@@ -109,6 +109,10 @@ final class MeetingResearchStore: ObservableObject {
     private var pendingSave: URL?
     private var meetingEnd: AnyCancellable?
     private var budget = LookupBudget()
+    private var waitingNames: [Candidate] = []
+    private var batchTask: Task<Void, Never>?
+    @Published private(set) var filteredAddresses = 0
+    @Published private(set) var lookupCacheHits = 0
     private nonisolated static let log = Logger(subsystem: "MeetingVoiceAssistant", category: "Research")
     static let nameKinds = ["人物", "公司", "组织", "产品", "模型", "作品", "术语"]
     private var nameTask: Task<Void, Never>?
@@ -227,7 +231,12 @@ final class MeetingResearchStore: ObservableObject {
             }
         }.value
         guard subtitles?.meetingArchive?.directory == directory, meetingID == id, candidates.isEmpty else { return }
-        candidates = restored.map { row in
+        candidates = restored.filter { row in
+            let keep = row.dismissed || Self.keepOnRestore(row) || hasLegacyQuickLookupState(row)
+                || agent?.cards.contains(where: { $0.candidateID == row.id }) == true
+            if !keep { filteredAddresses += 1 }
+            return keep
+        }.map { row in
             var row = row
             row.importance = Self.validImportance(row.importance)
             row.reason = Self.validReason(row.reason)
@@ -255,7 +264,7 @@ final class MeetingResearchStore: ObservableObject {
 
     var visibleCandidates: [Candidate] {
         ordered(candidates.filter {
-            !$0.dismissed
+            !$0.dismissed && Self.keepOnRestore($0)
                 && !$0.needsReview
                 && !hasPiTask($0)
         })
@@ -309,6 +318,11 @@ final class MeetingResearchStore: ObservableObject {
     private func reset(for id: UUID) {
         flushSave()
         budget = LookupBudget()
+        batchTask?.cancel()
+        batchTask = nil
+        waitingNames.removeAll()
+        filteredAddresses = 0
+        lookupCacheHits = 0
         for task in publicTasks.values { task.cancel() }
         for task in localTasks.values { task.cancel() }
         publicQueue.removeAll()
@@ -395,8 +409,14 @@ final class MeetingResearchStore: ObservableObject {
                            importance: Self.validImportance(hint.importance),
                            captionEvidence: hint.captionEvidence)
         }
-        reconcile(mentions, for: subtitle, revised: revised)
-        let entities = mentions.filter { Self.nameKinds.contains($0.kind) }
+        let visible = mentions.filter { !ResearchAddress.skip(topic: $0.topic, kind: $0.kind) }
+        let skipped = mentions.count - visible.count
+        if skipped > 0 {
+            filteredAddresses += skipped
+            subtitles?.meetingArchive?.record("nameAddressSkipped", ["count": skipped])
+        }
+        reconcile(visible, for: subtitle, revised: revised)
+        let entities = visible.filter { Self.nameKinds.contains($0.kind) }
         if entities.count > 1 {
             for index in candidates.indices where candidates[index].origin == subtitle.identity && !candidates[index].dismissed {
                 let item = candidates[index]
@@ -524,7 +544,7 @@ final class MeetingResearchStore: ObservableObject {
         topicLabelQueue.removeAll()
         topicLabelTask?.cancel()
         let tasks = Array(publicTasks.values) + Array(localTasks.values)
-            + [nameTask, nameEvidenceTask, topicLabelTask].compactMap { $0 }
+            + [nameTask, batchTask, nameEvidenceTask, topicLabelTask].compactMap { $0 }
         tasks.forEach { $0.cancel() }
         for task in tasks { await task.value }
         flushSave()
@@ -932,11 +952,29 @@ final class MeetingResearchStore: ObservableObject {
         }
     }
 
+    static func keepOnRestore(_ item: Candidate) -> Bool {
+        item.confirmed || item.edited || item.piTaskCreated == true ||
+            !item.note.isEmpty || !ResearchAddress.skip(topic: item.topic, kind: item.kind)
+    }
+
+    static func eligibleForDoubao(_ item: Candidate) -> Bool {
+        guard !item.edited, !item.confirmed, !item.dismissed, item.piTaskCreated != true,
+              nameKinds.contains(item.kind), effectiveImportance(item) == 3,
+              !ResearchAddress.skip(topic: item.topic, kind: item.kind),
+              item.nameClues.contains(where: { key($0).count >= 3 && key($0) != key(item.topic) }),
+              let alternate = item.alternateSpelling, !key(alternate).isEmpty,
+              key(alternate) != key(item.topic), !ResearchAddress.skip(topic: alternate, kind: item.kind)
+        else { return false }
+        return true
+    }
+
     private func queueNameCheck(_ item: Candidate) {
+        guard !ResearchAddress.skip(topic: item.topic, kind: item.kind), !hasPiTask(item) else { return }
         guard !isSettlingForExit, !item.nameCheckPending, !item.edited, !item.dismissed, !item.confirmed,
               (2...100).contains(item.topic.count), Self.nameKinds.contains(item.kind) else { return }
         let key = Self.nameCheckKey(item)
         if let match = verifiedSpellings[key] {
+            lookupCacheHits += 1
             subtitles?.meetingArchive?.record("nameLookupCacheHit", ["count": 1])
             applyVerifiedName(match, to: item)
             return
@@ -954,7 +992,7 @@ final class MeetingResearchStore: ObservableObject {
 
     private func currentLookup(_ checked: Candidate) -> Candidate? {
         candidates.first {
-            $0.id == checked.id && !$0.dismissed && !$0.edited && !$0.confirmed &&
+            $0.id == checked.id && !hasPiTask($0) && !$0.dismissed && !$0.edited && !$0.confirmed &&
                 Self.nameCheckKey($0) == Self.nameCheckKey(checked)
         }
     }
@@ -997,7 +1035,34 @@ final class MeetingResearchStore: ObservableObject {
         return value
     }
 
-    private func checkBatch(_ batch: [Candidate], meeting: UUID) async {
+    private func collectForDoubao(_ item: Candidate, meeting: UUID) {
+        waitingNames.append(item)
+        guard batchTask == nil else { return }
+        batchTask = Task(priority: .utility) {
+            defer { if meetingID == meeting { batchTask = nil } }
+            while !waitingNames.isEmpty {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                guard meetingID == meeting, !Task.isCancelled else { return }
+                let ready = waitingNames
+                waitingNames.removeAll()
+                var keys = Set<String>()
+                var unique: [Candidate] = []
+                for row in ready {
+                    guard let live = currentLookup(row), Self.eligibleForDoubao(live),
+                          keys.insert(Self.nameCheckKey(live)).inserted else {
+                        update(row.id) { $0.nameCheckPending = false }
+                        if let changed = candidates.first(where: { $0.id == row.id }),
+                           Self.nameCheckKey(changed) != Self.nameCheckKey(row) { queueNameCheck(changed) }
+                        continue
+                    }
+                    unique.append(live)
+                }
+                if !unique.isEmpty { await checkBatch(unique, meeting: meeting, collected: true) }
+            }
+        }
+    }
+
+    private func checkBatch(_ batch: [Candidate], meeting: UUID, collected: Bool = false) async {
         var matches: [UUID: MeetingResearchClient.NameMatch] = [:]
         var suggestions: [UUID: String] = [:]
         var aliases: [UUID: [String]] = [:]
@@ -1005,7 +1070,7 @@ final class MeetingResearchStore: ObservableObject {
         var outcomes: [UUID: String] = [:]
         var errors: [UUID: String] = [:]
         // Limit the number of simultaneous MCP processes, independently from the batch size.
-        for start in stride(from: 0, to: batch.count, by: 2) {
+        for start in stride(from: 0, to: collected ? 0 : batch.count, by: 2) {
             guard !Task.isCancelled, meetingID == meeting else { return }
             if subtitles?.recognitionUnderPressure == true { break }
             await withTaskGroup(of: (UUID, MeetingResearchClient.NameMatch?, String?).self) { group in
@@ -1030,12 +1095,18 @@ final class MeetingResearchStore: ObservableObject {
             }
         }
         guard !Task.isCancelled, meetingID == meeting else { return }
-        var unresolved = batch.filter { matches[$0.id] == nil && currentLookup($0) != nil }
-        var attempted = Set<UUID>()
-        var deferred = false
-        for turn in 0..<2 {
-            unresolved = unresolved.filter { currentLookup($0) != nil }
-            guard !unresolved.isEmpty, subtitles?.recognitionUnderPressure != true, budget.reserve(.doubao) else { break }
+        var unresolved = batch.filter { matches[$0.id] == nil && currentLookup($0) != nil &&
+            Self.eligibleForDoubao($0) && completedSearches.contains(Self.nameCheckKey($0)) }
+        let ledger = DoubaoBudget.shared
+        if !collected && ledger.blocked(meeting: meeting, research: nil) == nil {
+            for item in unresolved { collectForDoubao(item, meeting: meeting) }
+        }
+        let waiting = collected ? Set<UUID>() : Set(waitingNames.map(\.id))
+        var ticket: UUID?
+        repeat {
+            guard collected, !unresolved.isEmpty, subtitles?.recognitionUnderPressure != true,
+                  agent?.cards.contains(where: { $0.isActive && $0.tools.contains(.doubao) }) != true,
+                  ledger.blocked(meeting: meeting, research: nil) == nil else { break }
             let began = ProcessInfo.processInfo.systemUptime
             do {
                 let policy = try await client.doubaoPolicy(preset: "batch")
@@ -1043,7 +1114,7 @@ final class MeetingResearchStore: ObservableObject {
                 guard subtitles?.recognitionUnderPressure != true else { break }
                 unresolved = Array(unresolved.filter { currentLookup($0) != nil }.prefix(policy.batchSize))
                 guard !unresolved.isEmpty else { break }
-                attempted.formUnion(unresolved.map(\.id))
+
                 let inputs = unresolved.map { item in
                     MeetingResearchClient.BatchName(id: item.id, mention: item.topic, kind: item.kind,
                         alternate: item.alternateSpelling ?? "")
@@ -1065,30 +1136,30 @@ final class MeetingResearchStore: ObservableObject {
                 }
                 let live = Set(unresolved.filter { currentLookup($0) != nil }.map(\.id))
                 let submitted = inputs.filter { live.contains($0.id) }
-                guard !submitted.isEmpty else { break }
+                guard !submitted.isEmpty, subtitles?.recognitionUnderPressure != true,
+                      agent?.cards.contains(where: { $0.isActive && $0.tools.contains(.doubao) }) != true,
+                      let reservation = ledger.reserve(meeting: meeting, items: submitted.count) else {
+                    for item in submitted { outcomes[item.id] = "budget_skipped" }
+                    break
+                }
+                ticket = reservation
                 let response = try await client.suggestNames(submitted, policy: policy, startedAt: began)
+                var accepted = 0
+                defer { ledger.finish(reservation, failure: response.failure, retry: response.retry_after, accepted: accepted) }
                 guard !Task.isCancelled, meetingID == meeting else { return }
                 let diagnostics = response.diagnostics
                 let failed = !response.failure.isEmpty
-                budget.record(.doubao, failed: failed)
-                if ["rate_limited", "auth_expired", "captcha_required"].contains(response.failure) {
-                    budget.pauseDoubao(seconds: response.retry_after ?? policy.settings?.cooldown_seconds ?? 60)
-                }
                 subtitles?.meetingArchive?.record("nameBatch", [
                     "items": String(submitted.count), "queueMs": String(diagnostics.queue_ms),
                     "chatMs": String(diagnostics.chat_ms), "delivery": diagnostics.delivery_state,
                     "failure": Self.diagnosticCode(response.failure),
-                    "cleanup": Self.diagnosticCode(response.conversation_cleanup), "turn": String(turn + 1)
+                    "cleanup": Self.diagnosticCode(response.conversation_cleanup), "turn": "1"
                 ])
-                var missing = Set<UUID>()
                 for reply in response.results {
                     guard let item = unresolved.first(where: { $0.id == reply.id }) else { continue }
                     if reply.status != "success" {
                         let reason = failed ? response.failure : reply.failure
                         outcomes[item.id] = Self.diagnosticCode(reason)
-                        if !failed && reply.shouldFollowUp(importance: item.importance, batchSize: submitted.count, turn: turn) {
-                            missing.insert(item.id)
-                        }
                         continue
                     }
                     let spoken = Self.key(item.topic)
@@ -1096,6 +1167,7 @@ final class MeetingResearchStore: ObservableObject {
                     let anchored = item.nameClues.contains { $0.count >= 2 && reply.answer.contains($0) }
                     if name == spoken || anchored || name == Self.key(item.alternateSpelling ?? "") ||
                         Self.exactNameCorrectionRange(before: item.topic, after: reply.name, in: item.topic) != nil {
+                        accepted += 1
                         suggestions[item.id] = reply.name
                         outcomes[item.id] = "accepted"
                         sourceHints[item.id] = Array(reply.sources.filter {
@@ -1109,26 +1181,20 @@ final class MeetingResearchStore: ObservableObject {
                         outcomes[item.id] = "identity_rejected"
                     }
                 }
-                unresolved = unresolved.filter {
-                    missing.contains($0.id) && currentLookup($0) != nil
-                }
             } catch {
+                if let ticket { ledger.finish(ticket, failure: Self.lookupError(error)) }
                 guard !Task.isCancelled, meetingID == meeting else { return }
-                budget.record(.doubao, failed: true)
-                for item in unresolved {
-                    attempted.insert(item.id)
-                    outcomes[item.id] = Self.lookupError(error) == "timeout" ? "timeout_unknown" : "invalid_or_unknown"
-                }
-                break
+                for item in unresolved { outcomes[item.id] = ticket == nil ? "policy_failed" : "delivery_unknown" }
             }
-        }
-        for item in batch {
+        } while false
+        for item in batch where !waiting.contains(item.id) {
             guard !Task.isCancelled, meetingID == meeting else { return }
-            if attempted.contains(item.id), subtitles?.recognitionUnderPressure != true, matches[item.id] == nil, suggestions[item.id] == nil, currentLookup(item) != nil, item.importance == 3,
+            if subtitles?.recognitionUnderPressure != true, matches[item.id] == nil, suggestions[item.id] == nil,
+               currentLookup(item) != nil, item.importance == 3,
                !item.nameClues.isEmpty, budget.reserve(.codex) {
                 do {
                     matches[item.id] = try await client.detailedName(mention: item.topic, kind: item.kind,
-                        alternate: item.alternateSpelling, clues: item.nameClues, fallback: false)
+                        alternate: item.alternateSpelling, clues: item.nameClues)
                     guard meetingID == meeting, !Task.isCancelled else { return }
                     budget.record(.codex, failed: false)
                 } catch {
@@ -1147,12 +1213,6 @@ final class MeetingResearchStore: ObservableObject {
             update(item.id) { $0.nameCheckPending = false }
             guard currentLookup(item) != nil else {
                 if let live = candidates.first(where: { $0.id == item.id }) { queueNameCheck(live) }
-                continue
-            }
-            if match == nil && !attempted.contains(item.id) {
-                deferred = true
-                nameQueue.append(item.id)
-                update(item.id) { $0.nameCheckPending = true }
                 continue
             }
             let status = match != nil ? "matched" : suggestion != nil ? "suggested" : outcomes[item.id] ?? errors[item.id] ?? "noMatch"
@@ -1174,7 +1234,6 @@ final class MeetingResearchStore: ObservableObject {
                 }
             }
         }
-        if deferred { try? await Task.sleep(for: .seconds(5)) }
     }
 
     private func applyVerifiedName(_ match: MeetingResearchClient.NameMatch, to checked: Candidate) {

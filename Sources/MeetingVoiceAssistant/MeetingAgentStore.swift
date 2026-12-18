@@ -194,6 +194,7 @@ final class MeetingAgentStore: ObservableObject {
     private var undo: [UUID: Undo] = [:]
     private var taskTermEdits: [UUID: UUID] = [:]
     private var observation: AnyCancellable?
+    private var doubaoBudget = DoubaoBudget.shared
     private var evidenceCache = PublicEvidence()
     private var checks: [UUID: (card: UUID, task: Task<Void, Never>)] = [:]
     @Published private(set) var memorySaveFailed = false
@@ -217,11 +218,12 @@ final class MeetingAgentStore: ObservableObject {
 
     #if DEBUG
     // Replay archived tool events without binding a writable workspace or calling providers.
-    convenience init(replaying card: Card, meeting: UUID, subtitles: SubtitleStore) {
+    convenience init(replaying card: Card, meeting: UUID, subtitles: SubtitleStore, budget: DoubaoBudget? = nil) {
         self.init(subtitles: subtitles)
         self.meetingID = meeting
         self.cards = [card]
         self.evidenceCache = PublicEvidence(offline: true)
+        if let budget { self.doubaoBudget = budget }
     }
     #endif
 
@@ -750,6 +752,20 @@ final class MeetingAgentStore: ObservableObject {
             return fail("该工具未获准用于本次任务。")
         }
         switch name {
+        case "doubao_reserve":
+            guard cards.first(where: { $0.id == id })?.tools.contains(.doubao) == true,
+                  let ticket = doubaoBudget.reserve(meeting: meeting, research: id) else {
+                return fail("豆包预算或冷却限制，使用其他已授权渠道。")
+            }
+            return ok(ticket.uuidString)
+        case "doubao_finish":
+            guard let token = p["ticket"]?.text.flatMap(UUID.init(uuidString:)),
+                  doubaoBudget.state.calls.last(where: { $0.id == token })?.research == id else {
+                return fail("无效调用记录。")
+            }
+            doubaoBudget.finish(token, failure: p["failure"]?.text ?? "unknown_error",
+                                       retry: p["retry"]?.text.flatMap(Double.init))
+            return ok("已记录")
         case "meeting_context":
             let current = cards.first(where: { $0.id == id })
             return ok(contextForModel(includeCaptions: current?.candidateID == nil, for: current))

@@ -1,6 +1,6 @@
 # 会议语音助手
 
-在 Apple Silicon Mac 上采集会议音频，实时显示双语字幕，并把会上提到的人物、公司、组织和事件整理为可研究的候选。最新发行版本为 **v0.1.3（构建 48）**。
+在 Apple Silicon Mac 上采集会议音频，实时显示双语字幕，并把会上提到的人物、公司、组织和事件整理为可研究的候选。最新发行版本为 **v0.1.4（构建 49）**。
 
 ## 设计理念
 
@@ -10,7 +10,7 @@
 
 ## 安装与第一次使用
 
-1. 从 [GitHub Release v0.1.3](https://github.com/liuyiang-ai/meeting-voice-assistant/releases/tag/v0.1.3) 下载 `MeetingVoiceAssistant-v0.1.3-macOS-arm64.zip`。需要 **Apple Silicon Mac 和 macOS 15 或更新版本**。
+1. 从 [GitHub Release v0.1.4](https://github.com/liuyiang-ai/meeting-voice-assistant/releases/tag/v0.1.4) 下载 `MeetingVoiceAssistant-v0.1.4-macOS-arm64.zip`。需要 **Apple Silicon Mac 和 macOS 15 或更新版本**。
 2. 解压并将「会议语音助手.app」移到个人「应用程序」文件夹（`~/Applications`）。发行包使用临时签名。如系统阻止启动，在核对下载来源后通过「系统设置 → 隐私与安全性」处理。
 3. 打开 App，按 macOS 提示授权麦克风或系统音频。选择「系统音频」「麦克风」或「双路」，开始监听。暂停可继续同一场会议，结束会议后下一次监听会新建会议。
 4. 启用下表中的对应后端再使用字幕、翻译或研究。安装包包含 App、适配脚本与分人声辅助程序，模型权重和各服务的登录均需自行配置。
@@ -60,7 +60,7 @@ bash Scripts/nemo-caption-backend.sh serve "/path/to/nemotron-3.5-asr-streaming-
 ### 翻译、校订和发言人区分
 
 - **HY-MT3。** 使用支持 HY-MT3 GGUF 的 llama.cpp 运行 HY-MT3 1.8B，例如 `llama-server -m "/path/to/Hy-MT3-1.8B-Q4_K_M.gguf" --host 127.0.0.1 --port 18088`。App 使用本机 `/v1/chat/completions`。也可使用已下载中英文语言包的 Apple Translation。启用在线翻译配置后，部分请求可回退到 OpenCode Go。 [HY-MT3 1.8B GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)
-- **Whisper。** v0.1.3 按现有本机路径查找 `~/.local/envs/obsidian-heavy/bin/whisper-server` 和 `~/Models/whisper.cpp/ggml-large-v3.bin`。服务需支持 `--request-path`、`/health` 和带时间戳的 `/inference` 响应。缺少组件时可以使用实时字幕，将后台校订保持关闭。 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+- **Whisper。** v0.1.4 按现有本机路径查找 `~/.local/envs/obsidian-heavy/bin/whisper-server` 和 `~/Models/whisper.cpp/ggml-large-v3.bin`。服务需支持 `--request-path`、`/health` 和带时间戳的 `/inference` 响应。缺少组件时可以使用实时字幕，将后台校订保持关闭。 [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
 - **发言人区分。** 使用 FluidAudio 辅助程序和本机模型，为字幕回填发言人编号。从源码重建辅助程序时，将独立的 FluidAudio checkout 路径传给 `Scripts/build-speaker-helper.sh`。脚本会将会议分声入口加入该 checkout，再编译 CLI。 [FluidAudio](https://github.com/FluidInference/FluidAudio)
 
 ### 研究与 Codex 账号
@@ -79,12 +79,16 @@ npm install -g --prefix "$HOME/.npm-global" @earendil-works/pi-coding-agent@1.6.
 
 [Pi Agent](https://github.com/earendil-works/pi) · [OpenCode Go](https://opencode.ai/docs/go/) · [Codex CLI 安装](https://learn.chatgpt.com/docs/codex/cli) · [Codex 登录](https://learn.chatgpt.com/docs/auth?surface=cli)
 
+## 豆包调用与候选过滤
+
+自动校名优先复用本场证据和公开搜索，仅高价值且有拼写疑点的名称进入豆包合批。后台至少间隔 5 分钟，每小时最多 6 批，每场最多 8 批。会议助手内每日合计最多 20 次，主动研究每项最多 1 次。限流后停止本场后台调用并保存冷却状态。自动候选过滤 X 总、X 哥等称呼，手动添加及已有研究记录保留。跨应用总预算仍需由 Personal MCP Hub 实施。
+
 ## 会议记录与数据流向
 
 - App 将音轨、字幕、研究记录与候选保存于 `~/Library/Application Support/MeetingVoiceAssistant/Meetings`。在线翻译、候选发现和研究会按所启用的能力，将相关文本或公开查询问题发给对应服务。请根据会议的保密要求选择功能。
 - 研究记忆在后台逐条核验，报告无需等待。应用会复用搜索摘录，必要时访问研究工具返回的公开 HTTPS 网页或 PDF，并可将公开主张与摘录交给 Jev 核验。未确认的线索与已核实事实分开显示。
 - 日历匹配依赖另行配置的 OpenPlaud，可用 `MEETING_OPENPLAUD_DIR` 指定其位置。自动标题根据字幕生成，手动标题优先。
-- Obsidian 导出在会议结束后执行。v0.1.3 使用固定的 iCloud Vault 路径 `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Obsidian Vault`，识别到该 Vault 后写入 `20 meeting assistant`。其他 Vault 布局可在源码中的 `MeetingNoteExport.swift` 调整。
+- Obsidian 导出在会议结束后执行。v0.1.4 使用固定的 iCloud Vault 路径 `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/Obsidian Vault`，识别到该 Vault 后写入 `20 meeting assistant`。其他 Vault 布局可在源码中的 `MeetingNoteExport.swift` 调整。
 
 ## 从源码构建
 
