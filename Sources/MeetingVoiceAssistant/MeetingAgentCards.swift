@@ -102,34 +102,18 @@ struct MeetingAgentCards: View {
                         .equatable()
                 }
             }
-            if card.isActive, let current = card.steps.last(where: { $0.ended == nil }) {
+            if card.isActive, let current = card.steps.last(where: { $0.ended == nil && $0.name != "remember" }) {
                 stepLabel(current)
             } else if card.status == "running" {
                 Text("正在整理报告").font(MeetingTypography.caption).foregroundStyle(.secondary)
             }
-            if !card.isActive {
-                let failedTools = card.steps.filter {
-                    card.supersededStepIDs?.contains($0.id) != true
-                        && ["timeout", "unavailable", "input_rejected"].contains($0.status)
-                }
-                ForEach(failedTools) { step in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Label("\(step.title) · \(status(step.status))", systemImage: "exclamationmark.circle")
-                            .font(MeetingTypography.caption)
-                            .foregroundStyle(.secondary)
-                        if step.name == "remember", let reason = step.evidence {
-                            Text(reason)
-                                .font(MeetingTypography.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
-                }
+            if let findings = card.findings, !findings.isEmpty {
+                memoryDetail(findings)
             }
-            if !card.steps.isEmpty {
+            if card.steps.contains(where: { $0.name != "remember" }) {
                 DisclosureGroup("研究过程") {
                     VStack(alignment: .leading, spacing: 5) {
-                        ForEach(card.steps.filter { card.supersededStepIDs?.contains($0.id) != true }) { step in
+                        ForEach(card.steps.filter { $0.name != "remember" && card.supersededStepIDs?.contains($0.id) != true }) { step in
                             DisclosureGroup {
                                 if let evidence = step.evidence { ResearchMarkdownView(markdown: evidence).equatable() }
                             } label: { stepLabel(step) }
@@ -159,6 +143,26 @@ struct MeetingAgentCards: View {
             .font(MeetingTypography.bodyEmphasis)
         }
         .padding(.top, 6)
+    }
+
+    private func memoryDetail(_ items: [MeetingAgentStore.Finding]) -> some View {
+        let confirmed = items.filter { $0.state == .confirmed }.count
+        let leads = items.filter { $0.state == .lead }.count
+        let other = items.count - confirmed - leads
+        return DisclosureGroup("研究记忆 · 已确认 \(confirmed) · 线索 \(leads) · 待核实 \(other)") {
+            if agent.memorySaveFailed { Text("本场记忆写盘失败，当前结果仅在内存中可用。") }
+            ForEach(items) { item in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(item.label) · \(item.text)").textSelection(.enabled)
+                    if !item.reason.isEmpty { Text(item.reason).foregroundStyle(.secondary) }
+                    ForEach(item.sources, id: \.self) { link in
+                        if let url = URL(string: link) {
+                            Link((item.verifiedSources.contains(link) ? "支持依据 · " : "参考 · ") + (url.host ?? "来源"), destination: url)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.font(MeetingTypography.caption)
     }
 
     static func displayMessages(for card: MeetingAgentStore.Card) -> [MeetingAgentStore.Message] {

@@ -60,6 +60,7 @@ final class MeetingAgentStore: ObservableObject {
         var contextRevision = 0
         var meetingUpdates: [String]? = nil
         var firstCurrentReportIndex: Int? = nil
+        var findings: [Finding]? = nil
         var supersededStepIDs: Set<String>? = nil
         var isActive: Bool { status == "queued" || status == "running" }
 
@@ -193,8 +194,9 @@ final class MeetingAgentStore: ObservableObject {
     private var undo: [UUID: Undo] = [:]
     private var taskTermEdits: [UUID: UUID] = [:]
     private var observation: AnyCancellable?
-    private var rememberMutationInProgress = false
-    private var rememberMutationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var evidenceCache = PublicEvidence()
+    private var checks: [UUID: (card: UUID, task: Task<Void, Never>)] = [:]
+    @Published private(set) var memorySaveFailed = false
     private weak var subtitles: SubtitleStore?
     private let client = MeetingResearchClient()
     private let runner = MeetingPiTransport()
@@ -213,9 +215,21 @@ final class MeetingAgentStore: ObservableObject {
         }
     }
 
+    #if DEBUG
+    // Replay archived tool events without binding a writable workspace or calling providers.
+    convenience init(replaying card: Card, meeting: UUID, subtitles: SubtitleStore) {
+        self.init(subtitles: subtitles)
+        self.meetingID = meeting
+        self.cards = [card]
+        self.evidenceCache = PublicEvidence(offline: true)
+    }
+    #endif
+
     private func reset(_ meeting: UUID) {
         if pendingProgressSave != nil { persist() }
         for task in tasks.values { task.cancel() }
+        resetFindings()
+        memorySaveFailed = false
         pending.removeAll()
         cards.removeAll()
         expanded.removeAll()
@@ -323,6 +337,8 @@ final class MeetingAgentStore: ObservableObject {
     func cancel(_ id: UUID) {
         pending.removeAll { $0 == id }
         tasks[id]?.cancel()
+        stopFindings(id)
+        drainFindings()
         change(id) {
             $0.status = "cancelled"
             for i in $0.steps.indices where $0.steps[i].status == "running" {
@@ -335,6 +351,7 @@ final class MeetingAgentStore: ObservableObject {
 
     func stopForExit() async {
         stopping = true
+        resetFindings()
         for card in cards where card.isActive { cancel(card.id) }
         let running = Array(tasks.values)
         for task in running { await task.value }
@@ -571,7 +588,21 @@ final class MeetingAgentStore: ObservableObject {
         }.value
         guard !stopping, requestedMeeting.map({ meetingID == $0 && cards.isEmpty }) ?? !canSubmit, let results else { return }
         (workspace, meetingID, cards, context, restoredBackground) = results
+        let live = Self.activeFacts(context.facts, cards: cards)
+        for index in cards.indices {
+            let task = cards[index].id
+            guard var items = cards[index].findings else { continue }
+            for i in items.indices where items[i].state == .confirmed {
+                if !live.contains(where: { $0.text == items[i].text && $0.supports?.contains(where: { $0.task == task }) == true }) {
+                    items[i].state = .lead
+                    items[i].verifiedSources = []
+                    items[i].reason = "未恢复有效证据"
+                }
+            }
+            cards[index].findings = items
+        }
         canSubmit = true
+        drainFindings()
     }
 
     private func start(title: String, prompt: String, candidateID: UUID?, candidateNote: String? = nil) {
@@ -638,7 +669,10 @@ final class MeetingAgentStore: ObservableObject {
                 } catch {
                     guard !Task.isCancelled, meetingID == meeting else { return }
                     change(id) {
-                        if $0.status != "partial" {
+                        if $0.status != "partial", let available = Self.partialReport($0) {
+                            $0.messages.append(.init(text: available, user: false))
+                            $0.status = "partial"
+                        } else if $0.status != "partial" {
                             $0.status = error.localizedDescription.contains("时限") ? "timeout" : "failed"
                         }
                         $0.error = error.localizedDescription
@@ -653,7 +687,7 @@ final class MeetingAgentStore: ObservableObject {
         }
     }
 
-    private func receive(_ event: MeetingPiTransport.Event, id: UUID, meeting: UUID, sessionDirectory: URL) {
+    func receive(_ event: MeetingPiTransport.Event, id: UUID, meeting: UUID, sessionDirectory: URL) {
         guard meetingID == meeting, let card = cards.first(where: { $0.id == id }),
               card.status == "running" || (event.kind == "partial" && card.status == "cancelled") else { return }
         guard event.kind != "delta" else { return }
@@ -687,11 +721,16 @@ final class MeetingAgentStore: ObservableObject {
                 } else {
                     $0.steps.append(.init(id: key, name: event.name ?? "工具", status: status, began: Date()))
                 }
+                if status == "completed", ["searxng", "research_mcp"].contains(event.name ?? ""),
+                   let evidence = $0.steps.first(where: { $0.id == key })?.evidence {
+                    Self.refreshLeads(&$0, evidence: evidence)
+                }
             case "evidence":
                 if let i = $0.steps.firstIndex(where: { $0.id == event.id }) { $0.steps[i].evidence = event.text }
             default: break
             }
         }
+        if event.kind == "step" && event.status == "completed" { drainFindings() }
         if event.kind == "step" || event.kind == "evidence" {
             scheduleProgressSave()
         } else {
@@ -699,7 +738,7 @@ final class MeetingAgentStore: ObservableObject {
         }
     }
 
-    private func handleTool(_ event: MeetingPiTransport.Event, id: UUID, meeting: UUID) async -> MeetingPiTransport.Reply {
+    func handleTool(_ event: MeetingPiTransport.Event, id: UUID, meeting: UUID) async -> MeetingPiTransport.Reply {
         let call = event.id ?? ""
         func ok(_ value: String) -> MeetingPiTransport.Reply { .init(id: call, value: value, error: nil) }
         func fail(_ error: String, code: String? = nil) -> MeetingPiTransport.Reply {
@@ -742,9 +781,13 @@ final class MeetingAgentStore: ObservableObject {
                     $0.title = match.name
                     $0.meetingUpdates = []
                     $0.firstCurrentReportIndex = $0.messages.count
+                    $0.findings = nil
                     $0.supersededStepIDs = Set($0.steps.filter { $0.id != call }.map(\.id))
                 }
-                context.revision += 1
+                stopFindings(id)
+                context.facts = Self.activeFacts(context.facts, cards: cards)
+                saveFacts()
+                drainFindings()
                 let receipt = "公开来源确认正确写法为 \(match.name)。继续在本任务研究正确对象，并在新报告中保留仍适用的发现。\n\(match.url)"
                 setEvidence(step: call, task: id, detail: receipt)
                 return ok(receipt)
@@ -784,92 +827,11 @@ final class MeetingAgentStore: ObservableObject {
             } catch { return fail(error.localizedDescription) }
         case "remember":
             guard let fact = valid(p["fact"]?.text, limit: 300), fact.count >= 3 else {
-                return fail("共享发现须为 3–300 字。", code: "invalid_memory_input")
+                return ok("已跳过无效线索，继续研究，无需重试。")
             }
-            guard let rawSource = valid(p["source"]?.text, limit: 400),
-                  let sources = Self.publicSources(in: rawSource) else {
-                return fail(
-                    "来源须包含至少一个有效的 HTTPS 链接；多个链接请用空格、换行或 Markdown 引用分隔，不能混入 HTTP 或无效链接。",
-                    code: "invalid_memory_input"
-                )
-            }
-            guard sources.count <= 4, let card = cards.first(where: { $0.id == id }) else {
-                return fail("每次最多核对四个来源。", code: "invalid_memory_input")
-            }
-            let steps = sources.compactMap { source -> (String, Step)? in
-                guard let step = card.steps.reversed().first(where: {
-                    card.supersededStepIDs?.contains($0.id) != true && $0.status == "completed" &&
-                        ["codex", "searxng", "doubao", "research_mcp"].contains($0.name) &&
-                        Self.containsSource(source, in: $0.evidence ?? "")
-                }) else { return nil }
-                return (source, step)
-            }
-            guard steps.count == sources.count else {
-                return fail("来源须出现在本任务仍有效的公开研究步骤中。", code: "invalid_memory_input")
-            }
-            let proofs: [Support]
-            do {
-                proofs = try await withThrowingTaskGroup(of: Support.self) { group in
-                    for (source, step) in steps {
-                        group.addTask { [client] in
-                            let directExcerpt = step.name == "searxng" ? Self.citation(source, in: step.evidence ?? "") : nil
-                            let excerpt: String?
-                            if let directExcerpt { excerpt = directExcerpt }
-                            else { excerpt = try await client.sourceExcerpt(source) }
-                            guard let excerpt else { throw MeetingResearchClient.ResearchError.invalidResult }
-                            if excerpt != fact {
-                                let verdict = try await client.verifyPublicClaim(fact, excerpt: excerpt)
-                                guard verdict.verdict == "verified", verdict.action == "auto" else {
-                                    throw MeetingResearchClient.ResearchError.invalidResult
-                                }
-                            }
-                            return Support(task: id, step: step.id, source: source, excerpt: excerpt,
-                                           independentlyRetrieved: directExcerpt == nil)
-                        }
-                    }
-                    var bySource: [String: Support] = [:]
-                    for try await proof in group { bySource[proof.source] = proof }
-                    return sources.compactMap { bySource[$0] }
-                }
-            } catch MeetingResearchClient.ResearchError.invalidResult {
-                return fail("未找到足够的公开摘录，或摘录与结论不符。请改用能找到直接证据的来源。", code: "invalid_memory_input")
-            } catch { return fail("证据核验未完成，未写入共享记忆。") }
-            await acquireRememberMutation()
-            defer { releaseRememberMutation() }
-            guard !Task.isCancelled, meetingID == meeting, let workspace,
-                  let current = cards.first(where: { $0.id == id && $0.status == "running" }),
-                  current.supersededStepIDs == card.supersededStepIDs else { return fail("任务已失效。") }
-            var updatedContext = context
-            let prior = updatedContext.facts.first { $0.text == fact }
-            var combined = prior?.supports ?? []
-            for proof in proofs where !combined.contains(proof) { combined.append(proof) }
-            let memoryChanged = combined != prior?.supports
-            guard memoryChanged else { return ok("这条事实及其证据已保存。") }
-            updatedContext.facts.removeAll { $0.text == fact }
-            updatedContext.facts.append(Fact(text: fact, source: Self.mergedPublicSources(
-                existing: prior?.source ?? "", adding: sources), task: prior?.task ?? id, supports: combined))
-            updatedContext.revision += 1
-            guard let data = try? JSONEncoder().encode(updatedContext) else { return fail("本场记忆无法编码。") }
-            let saved = await withCheckedContinuation { continuation in
-                Self.storage.async {
-                    do {
-                        try data.write(to: workspace.appending(path: "memory.json"), options: .atomic)
-                        continuation.resume(returning: true)
-                    } catch { continuation.resume(returning: false) }
-                }
-            }
-            guard saved else { return fail("本场记忆写盘失败，请重试。") }
-            guard meetingID == meeting else { return fail("会议已切换，旧结果已保存在原会议。") }
-            context.facts = updatedContext.facts
-            context.revision += 1
-            change(id) {
-                for index in $0.steps.indices where $0.steps[index].name == "remember"
-                    && ["unavailable", "input_rejected"].contains($0.steps[index].status) {
-                    $0.steps[index].status = "retried"
-                }
-            }
-            setEvidence(step: call, task: id, detail: "已保存到本场共享记忆。")
-            return ok("已保存到本场共享记忆。")
+            let items = Self.candidates(fact, source: String((p["source"]?.text ?? "").prefix(2000)))
+            guard queueFindings(items, for: id) else { return ok("线索已记录或本轮已满，请继续研究，无需重试。") }
+            return ok("已提交后台核验，尚未确认。无需等待或重复提交，请继续研究。")
         case "set_term":
             guard subtitles.hasOpenMeeting, let before = valid(p["before"]?.text, limit: 80),
                   let after = valid(p["after"]?.text, limit: 80), before.count >= 2, before != after,
@@ -922,20 +884,161 @@ final class MeetingAgentStore: ObservableObject {
         return text
     }
 
-    private func acquireRememberMutation() async {
-        if rememberMutationInProgress {
-            await withCheckedContinuation { rememberMutationWaiters.append($0) }
-        } else {
-            rememberMutationInProgress = true
+    nonisolated static func refreshLeads(_ card: inout Card, evidence: String) {
+        guard var items = card.findings, items.contains(where: { $0.state == .lead && !$0.refreshed }) else { return }
+        for i in items.indices where items[i].state == .lead && !items[i].refreshed {
+            var links = items[i].sources
+            if links.isEmpty || !links.contains(where: { citation($0, in: evidence) != nil }) {
+                let direct = usableLinks(evidence).filter { link in
+                    guard let excerpt = citation(link, in: evidence) else { return false }
+                    return PublicEvidence.direct(items[i].text, excerpt)
+                }
+                links = direct + links
+            }
+            guard links.contains(where: { citation($0, in: evidence) != nil }) else { continue }
+            items[i].sources = Array(links.prefix(4))
+            items[i].refreshed = true
+            items[i].state = .pending
+            items[i].reason = ""
+        }
+        card.findings = items
+    }
+
+    private func queueFindings(_ items: [Finding], for id: UUID) -> Bool {
+        var accepted = false
+        change(id) { card in
+            var list = card.findings ?? []
+            for item in items {
+                if let i = list.firstIndex(where: { $0.text == item.text }) {
+                    let more = item.sources.filter { !list[i].sources.contains($0) }
+                    guard !more.isEmpty, list[i].state != .disputed else { continue }
+                    accepted = true
+                    list[i].sources = Array((more + list[i].sources).prefix(4))
+                    list[i].state = .pending
+                    list[i].reason = ""
+                } else if list.count < 96 {
+                    accepted = true
+                    list.append(item)
+                }
+            }
+            card.findings = list
+        }
+        if accepted { scheduleProgressSave(); drainFindings() }
+        return accepted
+    }
+
+    private func stopFindings(_ id: UUID) {
+        for (key, job) in checks where job.card == id {
+            job.task.cancel()
+            checks[key] = nil
+        }
+        change(id) { card in
+            for i in (card.findings ?? []).indices where card.findings?[i].state == .pending {
+                card.findings?[i].state = .lead
+                card.findings?[i].reason = "核验已停止"
+            }
         }
     }
 
-    private func releaseRememberMutation() {
-        if rememberMutationWaiters.isEmpty {
-            rememberMutationInProgress = false
-        } else {
-            rememberMutationWaiters.removeFirst().resume()
+    private func resetFindings() {
+        for job in checks.values { job.task.cancel() }
+        checks.removeAll()
+        let previous = evidenceCache
+        Task { await previous.stop() }
+        evidenceCache = PublicEvidence()
+    }
+
+    private func drainFindings() {
+        guard !stopping, let meetingID else { return }
+        for card in cards where card.status != "cancelled" {
+            for item in card.findings ?? [] where item.state == .pending && checks[item.id] == nil {
+                guard checks.count < 2 else { return }
+                let worker = Task(priority: .utility) { [weak self, evidenceCache] in
+                    let result = await evidenceCache.evaluate(item, card: card)
+                    guard !Task.isCancelled, let self, self.meetingID == meetingID else { return }
+                    self.checks[item.id] = nil
+                    defer { self.drainFindings() }
+                    guard let current = self.cards.first(where: { $0.id == card.id }),
+                          Self.canCommit(item, original: card, current: current) else { return }
+                    self.apply(result, to: item, card: card)
+                    if result.state == .lead && !item.refreshed {
+                        let added = Self.evidenceSteps(current).filter { step in
+                            ["searxng", "research_mcp"].contains(step.name) &&
+                            !card.steps.contains(where: { $0.id == step.id && $0.status == "completed" })
+                        }
+                        for step in added {
+                            self.change(card.id) { Self.refreshLeads(&$0, evidence: step.evidence ?? "") }
+                        }
+                    }
+                }
+                checks[item.id] = (card.id, worker)
+            }
         }
+    }
+
+    nonisolated static func canCommit(_ item: Finding, original: Card, current: Card) -> Bool {
+        current.id == original.id && current.status != "cancelled" &&
+        current.supersededStepIDs == original.supersededStepIDs &&
+        current.findings?.contains(item) == true &&
+        evidenceSteps(original).allSatisfy { current.steps.contains($0) }
+    }
+
+    private func apply(_ result: PublicEvidence.Result, to item: Finding, card: Card) {
+        let proofs = result.proofs
+        let old = context.facts.first { $0.text == item.text }
+        var combined = old?.supports ?? []
+        if result.conflicts {
+            combined.removeAll { $0.task == card.id }
+        } else {
+            for proof in proofs where !combined.contains(proof) { combined.append(proof) }
+        }
+        let changed = combined != (old?.supports ?? [])
+        if changed {
+            context.facts.removeAll { $0.text == item.text }
+            if let first = combined.first {
+                context.facts.append(Fact(text: item.text, source: Self.mergedPublicSources(
+                    existing: "", adding: combined.map(\.source)), task: first.task, supports: combined))
+            }
+            saveFacts()
+        }
+        change(card.id) { current in
+            guard let i = current.findings?.firstIndex(where: { $0.id == item.id }) else { return }
+            current.findings?[i].state = result.state
+            current.findings?[i].reason = result.reason
+            for proof in proofs where current.findings?[i].sources.contains(proof.source) == false {
+                current.findings?[i].sources.append(proof.source)
+            }
+            current.findings?[i].verifiedSources = result.conflicts ? [] : combined.filter { $0.task == card.id }.map(\.source)
+            if !result.conflicts && current.findings?[i].verifiedSources.isEmpty == false {
+                current.findings?[i].state = .confirmed
+            }
+        }
+        if changed { persist() } else { scheduleProgressSave() }
+    }
+
+    private func saveFacts() {
+        guard let workspace else { return }
+        context.revision += 1
+        let snapshot = context
+        memorySaveFailed = false
+        Self.storage.async { [weak self] in
+            do {
+                try JSONEncoder().encode(snapshot).write(to: workspace.appending(path: "memory.json"), options: .atomic)
+            } catch {
+                Self.storageLog.error("共享记忆写盘失败")
+                Task { @MainActor in
+                    guard let self, self.workspace == workspace, self.context.revision == snapshot.revision else { return }
+                    self.memorySaveFailed = true
+                }
+            }
+        }
+    }
+
+
+    nonisolated static func usableLinks(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        return sourceCandidates(in: raw).compactMap { publicSource($0) }
+            .filter { $0.count <= 400 && seen.insert($0).inserted }
     }
 
     nonisolated static func singlePublicSource(in raw: String) -> String? {
@@ -1027,6 +1130,8 @@ final class MeetingAgentStore: ObservableObject {
             let focus = index.focus(id: card.candidateID, title: card.title)
             selected = Self.recall(active, cards: cards, focus: focus)
             extra = Self.hypotheses(for: card, facts: selected)
+            extra += (card.findings ?? []).filter { $0.state == .lead || $0.state == .disputed }
+                .suffix(5).map { "\($0.label)（未核实，不可作为事实）：\($0.text)" }
             if let id = card.candidateID, let candidate = rows.first(where: { $0.id == id }),
                let origin = candidate.origin, let subtitles, subtitles.meetingID == meetingID,
                let row = subtitles.state.committedSubtitles.first(where: { $0.identity == origin })
@@ -1154,7 +1259,9 @@ final class MeetingAgentStore: ObservableObject {
         调用它核对正确名称，核对通过后围绕正确对象继续。单纯搜不到资料只标记待核实。
         用户明确纠词时调用 set_term，明确修改单条字幕或译文时按 ID 和版本调用 edit_caption。
         研究请求本身无权改字幕。私人会议材料不得放入公开查询，发出的查询只含公开主体和问题。
-        只将公开来源直接支持的单条事实交给 remember，优先逐字引用。不得提交会议陈述、推断或私有信息。要求 Codex 每条事实与唯一出处链接同一行。source 可提交一个或多个已返回的 HTTPS 链接，以空格、换行或 Markdown 引用分隔。
+        优先交付报告。校名失败用原名继续，单个渠道失败改用其他获准渠道，空结果最多换词一次。结果不足时交付已有发现并列出缺口，不隐瞒冲突。
+        名称和普通介绍可归属到单个工具的清晰回答。金额、股权等标明时期、单位和依据，缺证据时注明待核实。无需凑齐多个来源。
+        可选用 remember 提交有价值的公开线索，每条写明主体。source 可提供最多四个工具已返回的 HTTPS 链接，无链接也可保留为线索。不要提交私人信息、会议原话或推断。无需等待或重试记忆核验。
         遇到多个近音主体只问清必要歧义。
         """
 }

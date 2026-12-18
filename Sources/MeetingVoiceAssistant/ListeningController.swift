@@ -4,6 +4,13 @@ import MeetingCapture
 import MeetingCore
 import Synchronization
 
+@MainActor
+private final class QwenSessionState {
+    var useFallback = false
+    var triedRecovery = false
+    var activeFinals = 0
+}
+
 struct ListeningTelemetry: Equatable, Sendable {
     var generation: UInt64
     var lastFrameAt: TimeInterval? = nil
@@ -888,17 +895,15 @@ final class ListeningController: ObservableObject {
         var segmenter = QwenCaptionRecognizer.Segmenter()
         var lastTelemetry = -Double.infinity
         var lastOffset: Int?
-        var useFallback = false
-        var triedRecovery = false
+        let session = QwenSessionState()
         let pressureFeed = activeCaptionFeed
         var lastPressureReport = -Double.infinity
         defer { if activeCaptionFeed === pressureFeed { subtitleStore.recognitionUnderPressure = false } }
         var pendingFinals: [Task<Void, any Error>] = []
-        var activeFinals = 0
         var lastFinalBackpressure = -Double.infinity
         defer { for task in pendingFinals { task.cancel() } }
 
-        func commit(_ window: QwenCaptionRecognizer.Window) async throws {
+        @MainActor func commit(_ window: QwenCaptionRecognizer.Window) async throws {
             try Task.checkCancellation()
             guard isCurrent(request) else { throw CancellationError() }
             let segmentID = String(window.range.lowerBound)
@@ -913,7 +918,7 @@ final class ListeningController: ObservableObject {
             try Task.checkCancellation()
             guard isCurrent(request) else { throw CancellationError() }
             let result: QwenCaptionRecognizer.Result?
-            if !useFallback {
+            if !session.useFallback {
                 do {
                     var seen = Set<String>()
                     let terms = subtitleStore.meetingTerms.reversed().map(\.after).filter {
@@ -921,17 +926,17 @@ final class ListeningController: ObservableObject {
                             && seen.insert($0.lowercased()).inserted
                     }.prefix(12)
                     result = try await backend.transcribe(window.samples, terms: Array(terms))
-                    if triedRecovery && qwenDraftsDisabledGeneration == request.generation && isCurrent(request) {
+                    if session.triedRecovery && qwenDraftsDisabledGeneration == request.generation && isCurrent(request) {
                         qwenDraftsDisabledGeneration = nil
                         archive?.record("qwenRecovered", ["start": window.range.lowerBound])
                     }
                 } catch {
                     try Task.checkCancellation()
-                    let retryNextWindow = (error as? URLError)?.code == .timedOut && !triedRecovery
-                    useFallback = !retryNextWindow
-                    triedRecovery = true
+                    let retryNextWindow = (error as? URLError)?.code == .timedOut && !session.triedRecovery
+                    session.useFallback = !retryNextWindow
+                    session.triedRecovery = true
                     qwenDraftsDisabledGeneration = request.generation
-                    if useFallback {
+                    if session.useFallback {
                         backend.close()
                         activeRecognition = "Nemotron 3.5 · 回退"
                         failureMessage = "Qwen MLX 推理中断，已切至 Nemotron 3.5，录音继续。"
@@ -958,25 +963,25 @@ final class ListeningController: ObservableObject {
             didCommit = true
         }
 
-        func enqueueFinal(_ window: QwenCaptionRecognizer.Window) async throws {
+        @MainActor func enqueueFinal(_ window: QwenCaptionRecognizer.Window) async throws {
             if pendingFinals.count >= 3 {
                 let now = ProcessInfo.processInfo.systemUptime
-                if activeFinals >= 3, now - lastFinalBackpressure >= 2 {
+                if session.activeFinals >= 3, now - lastFinalBackpressure >= 2 {
                     lastFinalBackpressure = now
-                    archive?.record("qwenFinalQueueBackpressure", ["windows": activeFinals, "sampleOffset": window.range.lowerBound])
+                    archive?.record("qwenFinalQueueBackpressure", ["windows": session.activeFinals, "sampleOffset": window.range.lowerBound])
                 }
                 try await pendingFinals.removeFirst().value
             }
             let previous = pendingFinals.last
-            activeFinals += 1
+            session.activeFinals += 1
             pendingFinals.append(Task { @MainActor in
-                defer { activeFinals -= 1 }
+                defer { session.activeFinals -= 1 }
                 try await previous?.value
                 try await commit(window)
             })
         }
 
-        func flushFinals() async throws {
+        @MainActor func flushFinals() async throws {
             while !pendingFinals.isEmpty { try await pendingFinals.removeFirst().value }
         }
 
@@ -993,9 +998,9 @@ final class ListeningController: ObservableObject {
                 lastTelemetry = now
             }
             let lag = pressureFeed?.backlog(after: frame) ?? 0
-            let pressure = lag >= (subtitleStore.recognitionUnderPressure ? 1 : 3) || activeFinals >= 3
+            let pressure = lag >= (subtitleStore.recognitionUnderPressure ? 1 : 3) || session.activeFinals >= 3
             if pressure != subtitleStore.recognitionUnderPressure || now - lastPressureReport >= 30 {
-                archive?.record("recognitionPressure", ["backlogMs": Int(lag * 1000), "finals": activeFinals,
+                archive?.record("recognitionPressure", ["backlogMs": Int(lag * 1000), "finals": session.activeFinals,
                                                         "throttled": pressure ? 1 : 0])
                 lastPressureReport = now
                 subtitleStore.recognitionUnderPressure = pressure
@@ -1023,7 +1028,7 @@ final class ListeningController: ObservableObject {
             for window in ready where lastOffset == nil || lastOffset == offset || window.range.upperBound > offset {
                 try await enqueueFinal(window)
             }
-            if activeFinals == 0, !pressure,
+            if session.activeFinals == 0, !pressure,
                qwenDraftTask == nil,
                qwenDraftRequestID == nil,
                qwenDraftsDisabledGeneration != request.generation,

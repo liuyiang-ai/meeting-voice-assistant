@@ -2,8 +2,9 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-swift build --product MeetingVoiceAssistant
-bin_dir=$(swift build --show-bin-path)
+configuration="${MEETING_BUILD_CONFIGURATION:-debug}"
+swift build -c "$configuration" --product MeetingVoiceAssistant
+bin_dir=$(swift build -c "$configuration" --show-bin-path)
 installed_app="$HOME/Applications/会议语音助手.app"
 app=${MEETING_VOICE_APP_OUTPUT:-"$installed_app"}
 identity=${MEETING_VOICE_SIGN_IDENTITY:--}

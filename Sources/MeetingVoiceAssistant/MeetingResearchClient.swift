@@ -1,4 +1,5 @@
 import Darwin
+import PDFKit
 import Foundation
 
 struct MeetingResearchReport: Codable, Sendable {
@@ -369,6 +370,28 @@ struct MeetingResearchClient: Sendable {
         guard !clues.isEmpty, let excerpt = match.excerpt, !excerpt.isEmpty, excerpt.count <= 300 else { return nil }
         let claim = "公开资料中的「\(match.name)」与这些身份线索指向同一主体：\(clues.joined(separator: "、"))"
         return try await verifyPublicClaim(claim, excerpt: excerpt)
+    }
+
+    func publicBody(_ source: String, helper: URL? = Bundle.main.url(forResource: "meeting-pi-agent", withExtension: "mjs")) async throws -> String? {
+        guard let helper else {
+            throw ResearchError.executableMissing("meeting-pi-agent")
+        }
+        let input = try JSONEncoder().encode(["url": source])
+        return try await Self.inBackground { directory in
+            let start = ContinuousClock.now
+            let output = try Self.run(Self.executable("node"), [helper.path, "--source-body"],
+                                      input: String(decoding: input, as: UTF8.self), in: directory, timeout: 21)
+            let body = try JSONDecoder().decode(String.self, from: output)
+            guard body == "pdf" else { return body }
+            guard let pdf = PDFDocument(url: directory.appending(path: "source.pdf")), !pdf.isLocked else { return nil }
+            var text = ""
+            for index in 0..<min(300, pdf.pageCount) {
+                try Task.checkCancellation()
+                guard ContinuousClock.now - start < .seconds(20), text.utf8.count < 900_000 else { break }
+                if let page = pdf.page(at: index)?.string { text += String(page.prefix(30000)) + "\n" }
+            }
+            return text.isEmpty ? nil : text
+        }
     }
 
     func sourceExcerpt(_ source: String) async throws -> String? {

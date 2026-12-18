@@ -21,7 +21,7 @@ process.on('SIGTERM', () => {
     process.exit(143);
 });
 process.stdin.on('end', () => {
-    if (['--verify-name', '--search-name', '--doubao-name', '--doubao-policy', '--doubao-batch', '--parse-name-batch', '--source-excerpt'].includes(process.argv[2])) return;
+    if (['--verify-name', '--search-name', '--doubao-name', '--doubao-policy', '--doubao-batch', '--parse-name-batch', '--source-body', '--source-excerpt'].includes(process.argv[2])) return;
     sessionAbort.abort();
     for (const child of children) child.kill();
     process.exit();
@@ -348,6 +348,58 @@ if (process.argv[2] === '--doubao-batch') {
     }
 }
 
+// Only fetch public HTTPS pages. Pin the validated IPv4 address for this request;
+// never follow redirects, inherit credentials, or pass meeting context to the site.
+if (process.argv[2] === '--source-body') {
+    try {
+        const { lookup } = await import('node:dns/promises');
+        const { isIP, BlockList } = await import('node:net');
+        const { get } = await import('node:https');
+        const { writeFileSync } = await import('node:fs');
+        const target = new URL(JSON.parse(readFileSync(0, 'utf8')).url);
+        if (target.protocol !== 'https:' || target.port || target.username || target.password ||
+            isIP(target.hostname) || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(target.hostname) ||
+            /\.(local|localhost|internal|lan|home|test|invalid)$/i.test(target.hostname)) throw Error();
+        const blocked = new BlockList();
+        for (const [ip, bits] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],
+            ['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],
+            ['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',3]]) {
+            blocked.addSubnet(ip, bits);
+        }
+        const { address } = await lookup(target.hostname, { family: 4 });
+        if (blocked.check(address)) throw Error();
+        const response = await new Promise((resolve, reject) => {
+            get(target, { agent: false, family: 4, lookup: (_, opts, cb) => cb(null, address, 4),
+                signal: AbortSignal.timeout(/\.pdf$/i.test(target.pathname) ? 20000 : 10000)
+            }, resolve).on('error', reject);
+        });
+        const type = response.headers['content-type'] ?? '';
+        if (response.statusCode !== 200 || !/^(application\/pdf|text\/(html|plain))\b/i.test(type)) {
+            response.destroy();
+            throw Error();
+        }
+        let size = 0;
+        const chunks = [];
+        for await (const chunk of response) {
+            size += chunk.length;
+            if (size > 16 * 1024 * 1024) throw Error();
+            chunks.push(chunk);
+        }
+        const bytes = Buffer.concat(chunks);
+        if (bytes.subarray(0, 5).toString() === '%PDF-') {
+            writeFileSync('source.pdf', bytes, {flag:'wx', mode:0o600});
+            send('pdf');
+        } else {
+            const text = new TextDecoder(/charset=["']?gb/i.test(type) ? 'gb18030' : 'utf-8').decode(bytes)
+                .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+                .replace(/<[^>]{1,2048}>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/&amp;/g, '&')
+                .replace(/\s+/g, ' ').trim();
+            send(text.slice(0, 200000));
+        }
+    } catch { process.exitCode = 1; }
+    finally { stdin.close(); }
+}
+
 if (process.argv[2] === '--source-excerpt') {
     try {
         const { url } = JSON.parse(readFileSync(0, 'utf8'));
@@ -397,7 +449,7 @@ const definitions = {
     meeting_context: '读取当前会的最新术语和已核对的共享发现。',
     edit_caption: '按上下文里的字幕 ID 与版本改写一条字幕或译文。',
     set_term: '记录用户明确指定的本场旧词与新词，更新历史和后续字幕。',
-    remember: '只保存公开资料直接支持的一条事实。优先逐字使用搜索摘要或与链接同一行的证据。每个来源必须独立支持该事实，不得提交会议原话或推断。source 可含一个或多个 HTTPS 链接；多个链接用空格、换行或 Markdown 引用分隔。',
+    remember: '可选。异步提交公开研究线索，写清主体。提供已有链接即可，缺少链接时仅保留线索。不要发送私人材料、会议原话或推断。无需等待或重试。',
     jev_route: '仅当自动研究路线有歧义时，用 Jev 比较路线。query 只填公开问题。'
 };
 
@@ -413,7 +465,13 @@ async function run(input) {
     let lastFlush = 0;
     let batchStarted = 0;
     let deltaTimer;
-    let rememberRejectedInputs = 0;
+    const submitted = new Set();
+    const failures = new Map();
+    const seenQueries = new Map();
+    const researchTime = (input.runSeconds ?? 600) * 800;
+    const deadline = performance.now() + researchTime;
+    const report = '请立即使用已有信息生成报告，明确标注缺口，不再补查。';
+    const skip = text => ({ content: [{ type: 'text', text }], details: {} });
     function flushDelta() {
         clearTimeout(deltaTimer);
         deltaTimer = undefined;
@@ -438,7 +496,7 @@ async function run(input) {
         research_mcp: 45,
         local_rag: 22,
         correct_research_subject: input.correctionTimeoutSeconds ?? 78,
-        remember: 35,
+        remember: 4,
         jev_route: 8
     };
     const selected = input.tools.filter(name => Object.hasOwn(definitions, name));
@@ -454,7 +512,7 @@ async function run(input) {
         set_term: { before: Type.String({ minLength: 2, maxLength: 80 }), after: Type.String({ minLength: 1, maxLength: 80 }) },
         remember: {
             fact: Type.String({ minLength: 3, maxLength: 300 }),
-            source: Type.String({ maxLength: 400, description: '一个或多个已返回的 HTTPS 链接；多个链接用空格、换行或 Markdown 引用分隔。' })
+            source: Type.Optional(Type.String({ maxLength: 2000, description: '最多四个已返回的 HTTPS 链接，空格或换行分隔。' }))
         },
         correct_research_subject: { name: Type.String({ minLength: 2, maxLength: 100 }), source: Type.String({ maxLength: 400 }) },
         meeting_context: {}
@@ -464,11 +522,18 @@ async function run(input) {
             name, label: name, description: definitions[name],
             parameters: Type.Object(fields[name] ?? queryFields),
             async execute(_toolCallId, parameters, cancellation) {
+                const remaining = Math.floor(deadline - performance.now());
+                if (remaining <= 0) return skip(report);
+                if (['searxng', 'doubao', 'research_mcp', 'codex', 'rag', 'local_rag'].includes(name)) {
+                    if ((failures.get(name) ?? 0) >= 2) return skip('该渠道暂不可用，请改用已授权的其他渠道或直接交付。');
+                    const query = JSON.stringify([name, parameters.query.trim()]);
+                    if ((seenQueries.get(query) ?? 0) >= 2) return skip('同一查询已执行两次，使用现有结果继续。');
+                    seenQueries.set(query, (seenQueries.get(query) ?? 0) + 1);
+                }
                 if (name === 'remember') {
-                    if (rememberRejectedInputs > 4 || (limits.get(name) ?? 0) >= 4) {
-                        return { content: [{ type: 'text', text: '本轮共享记忆保存或格式重试次数已用完。可在后续对话继续。' }], details: {} };
-                    }
-                    limits.set(name, (limits.get(name) ?? 0) + 1);
+                    const key = JSON.stringify([parameters.fact.trim(), parameters.source?.trim()]);
+                    if (submitted.has(key) || submitted.size >= 12) return skip('无需再提交记忆，请继续整理报告。');
+                    submitted.add(key);
                 } else if (['edit_caption', 'set_term', 'meeting_context', 'jev_route', 'correct_research_subject'].includes(name)) {
                     const limit = ['jev_route', 'correct_research_subject'].includes(name) ? 1 : 4;
                     if (++total > 12 || (limits.get(name) ?? 0) >= limit) {
@@ -478,7 +543,7 @@ async function run(input) {
                 }
                 const call = randomUUID();
                 const signal = AbortSignal.any([sessionAbort.signal, cancellation ?? new AbortController().signal,
-                    AbortSignal.timeout((toolTimeoutSeconds[name] ?? 22) * 1_000)]);
+                    AbortSignal.timeout(Math.min(remaining, (toolTimeoutSeconds[name] ?? 22) * 1_000))]);
                 send({ kind: 'step', id: call, name, status: 'running' });
                 let status = 'completed';
                 let value;
@@ -531,6 +596,7 @@ async function run(input) {
                     } else {
                         value = await hostTool(call, name, parameters, signal);
                     }
+                    failures.delete(name);
                     const detail = typeof value === 'string' ? value : JSON.stringify(value ?? {});
                     if (Object.hasOwn(direct, name) || name === 'research_mcp') {
                         send({ kind: 'evidence', id: call, name, text: detail.slice(0, 8_000) });
@@ -539,23 +605,16 @@ async function run(input) {
                 } catch (error) {
                     status = signal.reason?.name === 'TimeoutError' || error?.code === 'timeout'
                         ? 'timeout' : signal.aborted ? 'cancelled' : 'unavailable';
+                    if (status !== 'cancelled') failures.set(name, (failures.get(name) ?? 0) + 1);
                     if (researchFailure && status !== 'cancelled') {
                         const detail = status === 'timeout' ? `${researchFailure}（超时）` : researchFailure;
                         send({ kind: 'evidence', id: call, name, text: detail });
                         return { content: [{ type: 'text', text: detail }], details: {} };
                     }
-                    if (name === 'remember' && error instanceof HostToolError) {
-                        if (error.code === 'invalid_memory_input') {
-                            status = 'input_rejected';
-                            rememberRejectedInputs++;
-                            limits.set(name, Math.max(0, (limits.get(name) ?? 0) - 1));
-                        }
-                        send({ kind: 'evidence', id: call, name, text: error.message });
-                        return { content: [{ type: 'text', text: error.message }], details: {} };
-                    }
+                    if (name === 'remember') return skip('已跳过本条记录，无需重试，继续交付研究结果。');
                     if (['codex', 'rag', 'correct_research_subject'].includes(name) && error instanceof HostToolError) {
                         send({ kind: 'evidence', id: call, name, text: error.message });
-                        return { content: [{ type: 'text', text: error.message }], details: {} };
+                        return { content: [{ type: 'text', text: error.message + (name === 'correct_research_subject' ? ' 暂用原名称继续研究，注明歧义。' : ' 继续使用已有资料或其他获准渠道。') }], details: {} };
                     }
                     return { content: [{ type: 'text', text: `${name} ${status}，保留已有来源，按用户允许的工具继续。` }], details: {} };
                 } finally {
@@ -594,6 +653,10 @@ async function run(input) {
             else if (!deltaTimer) deltaTimer = setTimeout(flushDelta, remaining);
         }
     });
+    const finishTimer = setTimeout(() => {
+        session.setActiveToolsByName([]);
+        session.steer(report).catch(() => {});
+    }, Math.max(0, deadline - performance.now()));
     try {
         await session.prompt(input.prompt);
         flushDelta();
@@ -607,6 +670,7 @@ async function run(input) {
         }
     } finally {
         flushDelta();
+        clearTimeout(finishTimer);
         unsubscribe();
         session.dispose();
     }

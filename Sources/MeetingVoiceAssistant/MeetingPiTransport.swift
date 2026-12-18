@@ -8,6 +8,7 @@ struct MeetingPiTransport: Sendable {
 
     struct Request: Encodable, Sendable {
         let kind = "start"
+        var runSeconds = 155
         let workspace: String
         let sessionDirectory: String
         let sessionFile: String?
@@ -76,6 +77,9 @@ struct MeetingPiTransport: Sendable {
             ? try? await MeetingResearchClient().doubaoPolicy(preset: "single") : nil
         let correctionSeconds = 10 + 22 + Int(single?.outer_seconds ?? 15) + 9 + 5
         request.correctionTimeoutSeconds = correctionSeconds
+        if !Set(request.tools).isDisjoint(with: ["searxng", "doubao", "codex", "research_mcp"]) {
+            request.runSeconds = max(600, Int(ceil((doubaoPolicy?.outer_seconds ?? 0) * 1.25)))
+        }
         try Task.checkCancellation()
         let manager = FileManager.default
         let home = manager.homeDirectoryForCurrentUser
@@ -141,17 +145,11 @@ struct MeetingPiTransport: Sendable {
                 continuation.finish(throwing: error)
             }
         }
-        let budget = RunDeadline()
+        let deadline = ContinuousClock.now + .seconds(request.runSeconds)
         let watchdog = Task.detached(priority: .utility) {
             do {
-                while true {
-                    let deadline = await budget.end
-                    try await Task.sleep(until: deadline, clock: .continuous)
-                    if await budget.end <= ContinuousClock.now {
-                        continuation.finish(throwing: Failure("研究总时限已到，已保留部分结果。"))
-                        return
-                    }
-                }
+                try await Task.sleep(until: deadline, clock: .continuous)
+                continuation.finish(throwing: Failure("研究总时限已到，已保留部分结果。"))
             } catch {}
         }
         defer {
@@ -172,23 +170,12 @@ struct MeetingPiTransport: Sendable {
                     for try await event in events {
                         try Task.checkCancellation()
                         if event.kind == "call" {
-                            if event.name == "codex", request.tools.contains("codex") {
-                                await budget.allowTool(seconds: Self.codexTimeoutSeconds)
-                            }
                             group.addTask {
                                 let reply = await tool(event)
                                 try Task.checkCancellation()
                                 _ = try? await Self.writeSerialized(reply, to: input)
                             }
                             continue
-                        }
-                        if event.kind == "step", event.status == "running",
-                           event.name == "doubao", let doubaoPolicy {
-                            await budget.allowTool(seconds: Int(doubaoPolicy.outer_seconds), grace: 0)
-                        }
-                        if event.kind == "step", event.status == "running",
-                           event.name == "correct_research_subject", request.tools.contains("correct_research_subject") {
-                            await budget.allowTool(seconds: correctionSeconds, grace: 40)
                         }
                         if event.kind == "delta" {
                             if let text = event.text { await answer.append(text) }
@@ -232,14 +219,6 @@ struct MeetingPiTransport: Sendable {
     private static func transcriptEvent(kind: String, text: String) -> Event {
         Event(kind: kind, id: nil, name: nil, status: nil, text: text, sessionFile: nil,
               parameters: nil, bridgeSentAtMs: nil, batchMs: nil, characters: nil, receivedAt: nil)
-    }
-
-    private actor RunDeadline {
-        private(set) var end = ContinuousClock.now + .seconds(155)
-        func allowTool(seconds: Int, grace: Int = 40) {
-            // Allow the bridge to report a tool timeout and Pi to finish the answer.
-            end = max(end, ContinuousClock.now + .seconds(seconds + grace))
-        }
     }
 
     private static func writeSerialized(_ reply: Reply, to output: FileHandle) async throws {
